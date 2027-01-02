@@ -1,0 +1,2 @@
+-r ../FlagDive/rtc/requirements.txt
+numpy==2.6.0
