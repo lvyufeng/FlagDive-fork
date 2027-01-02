@@ -196,3 +196,9 @@ The display must stay dedicated to the test.
 
 For the separate stepwise screenshots and text instructions see
 [document control](../../benchmarks/document-control.md).
+
+For a separate action-only experiment set `FLAGDIVE_X11_ACTION_ONLY=1`
+in addition to the document keyboard and Omni options. The negotiated
+session continues accepting audio and video, with spoken generation
+suppressed for the bounded run. A missing grant aborts the session.
+The normal voice setting is unchanged.

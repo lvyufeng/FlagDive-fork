@@ -109,3 +109,30 @@ class DocumentEvidence(unittest.TestCase):
             self.assertCountEqual([r['arm'] for r in trials], ['scoped', 'native', 'keyboard'])
             for key in ('seed', 'editor', 'front', 'city', 'second', 'initial', 'expected'):
                 self.assertEqual(len({r[key] for r in trials}), 1, key)
+
+    def test_voice_evidence_keeps_file_and_finish_separate(self):
+        from collections import defaultdict
+        import csv
+        import random
+        root = Path(__file__).resolve().parents[1]
+        cities = runpy.run_path(str(root / 'scripts/x11/fixture.py'))['CITIES']
+        trials = defaultdict(list)
+        with (root / 'benchmarks/document-voice.csv').open(encoding='utf8') as f:
+            for r in csv.DictReader(f):
+                trials[r['seed']].append(r['arm'])
+                labels = random.Random(r['seed']).sample(cities, len(cities))
+                self.assertEqual(labels.index('杭州') + 1, int(r['row']))
+                self.assertEqual(int(r['done']), int(r['verified']) and int(r['requested']))
+                if int(r['verified']):
+                    self.assertEqual((r['saved'], r['exact']), ('1', '1'))
+                    self.assertIn('type', r['posted'].split())
+                    self.assertTrue(r['save_ms'])
+                    self.assertEqual(r['frames'], r['accepted'])
+                self.assertEqual(r['other_planners'], '0')
+                if r['arm'] == 'quiet':
+                    self.assertEqual((r['speech_packets'], r['listen_units']), ('0', '96'))
+                if r['arm'] != 'pixels':
+                    self.assertNotIn('click', r['posted'].split())
+        self.assertEqual(len(trials), 5)
+        for arms in trials.values():
+            self.assertCountEqual(arms, ['voice', 'pixels', 'quiet'])

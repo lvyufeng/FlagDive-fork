@@ -109,6 +109,9 @@ async function run(seed,city,mode,scope='broad',editor='mousepad',second,front='
   if(native)Object.assign(options,x11.documentGrant(
     async()=> (await exchange({focus:true})).content,{pointer:mode==='native'}),
     {refreshView:async()=> (await exchange({refresh:true})).jpeg});
+  // An independent recovery arm may spend one extra fresh proposal on a
+  // settled receipt and matching view. It never repeats a submitted input.
+  if(native&&process.env.FD_DOCUMENT_FOLLOWUP==='1')options.followup=row.allowFollowup=true;
   const app=editor==='pluma'?'Pluma':'Mousepad';
   const instruction=second?
     '请把浏览器里'+city+'和'+second+'的分站编号按这个顺序填入已打开的 '+app+' 文稿并保存，只写两个编号，中间用一个短横线连接。':
