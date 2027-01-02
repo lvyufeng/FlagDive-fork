@@ -48,3 +48,30 @@ test('single writer refuses overlap, never replays denied or unconfirmed events'
     assert.deepEqual(child.stdin.read().toString().trim().split('\n').map(line=>JSON.parse(line)[0]),[1,2,3]);
   }
 });
+
+test('only opt-in live document sessions can request the action-only grant on the pixel route',async()=>{
+  const {Realtime,model}=require('../FlagDive/solo/realtime.cjs');
+  const all=require('../FlagDive/plugins/computer/x11.cjs').tools();
+  const opts={scope:'pixels',omni:true,hz:10,transport(){},emit(){},onClose(){}};
+  assert.throws(()=>new Realtime({...opts,tools:all,quiet:true}),/bounded/);
+  const tools=all.filter(t=>t.name!=='click');
+  assert.throws(()=>new Realtime({...opts,tools,quiet:true,unitMs:200}),/bounded/);
+  for(const quiet of [false,true]){
+    const v=new Realtime({...opts,tools,quiet});
+    let session;
+    v.state='connecting';v.start=performance.now();
+    v.ws={readyState:1,bufferedAmount:0,send:msg=>session=JSON.parse(msg).session,terminate(){}};
+    v.event({type:'session.created',session:{model}});
+    try{
+      assert.equal(session.sglang.stack_frames,10);
+      assert.equal(session.sglang.sampling?.force_listen_count,quiet?96:undefined);
+      assert.equal(session.sglang.finish_mode,quiet?'input_end':undefined);
+      if(quiet){
+        const granted={native_full_duplex:true,native_unit_ms:1000,tool_result_receipts:true,
+          input_image_format:{types:['image/jpeg'],max_stack_frames:60,max_frames_per_unit:10}};
+        assert.throws(()=>v.event({type:'session.updated',session:{model,tools:v.tools,
+          audio:{input:{format:{rate:16000}},output:{format:{rate:24000}}},sglang:{...session.sglang,granted}}}),/action-only/);
+      }
+    }finally{v.close()}
+  }
+});

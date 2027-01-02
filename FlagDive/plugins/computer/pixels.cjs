@@ -123,6 +123,7 @@ async function runPixels({manifest,cuePCM,wav,observe,signal,note,recover=false,
   if(unitMs!==1000&&(!review||manifest!=='isolated'))throw Error('Invalid unit scope');
   const locate=x11?.locator;
   const keyboard=x11?.keyboard===true;
+  if(x11?.quiet&&!keyboard)throw Error('Action-only X11 requires the document keyboard');
   if(keyboard&&(!omni||manifest!=='isolated'||review||locate||unitMs!==1000))
     throw Error('Document keyboard requires an isolated 1 s Omni session without a locator');
   if(locate&&(!review||manifest!=='isolated'||typeof locate!=='function'))throw Error('Invalid locator scope');
@@ -208,7 +209,7 @@ async function runPixels({manifest,cuePCM,wav,observe,signal,note,recover=false,
     }
     if(serialTools)serial=new serialTools.SerialActions({signal:active,note,refuse,
       snapshot:()=>aligned()?frame:null,execute:dispatch});
-    const voice=new Realtime({omni,unitMs,scope:plus?(scoped.terminal?'scoped-presentation':'scoped'):'pixels',hz:10,
+    const voice=new Realtime({omni,unitMs,quiet:x11?.quiet===true,scope:plus?(scoped.terminal?'scoped-presentation':'scoped'):'pixels',hz:10,
       tools:tools.map(t=>({...t,parameters:{type:'object',properties:t.parameters.properties,required:t.parameters.required}})),
       transport:()=>transport=new RTCTransport({omni,native76,shortUnits:unitMs!==1000,binary:x11?.executable??binary,doc:manifest,image:linux?'--x11':'--pixels',note:media,shown}),
       emit(type,data){

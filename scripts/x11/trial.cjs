@@ -13,6 +13,7 @@ async function main(){
   const profile=process.env.FLAGDIVE_X11_PROFILE??'legacy';
   if(!['legacy','omni','native76'].includes(profile))throw Error('Unknown X11 profile');
   const keyboard=process.env.FLAGDIVE_X11_KEYBOARD==='1';
+  const quiet=process.env.FLAGDIVE_X11_ACTION_ONLY==='1';
   const grounding=process.env.FLAGDIVE_X11_GROUNDING==='1';
   if(grounding&&profile!=='omni')throw Error('Click review requires omni');
   const unitMs=Number(process.env.FLAGDIVE_X11_UNIT_MS??1000);
@@ -37,9 +38,9 @@ async function main(){
     fs.writeSync(log,JSON.stringify({...data,type,ms:Math.round(performance.now()-start)})+'\n');
   }
   const locator=owl?require('./owl/locate.cjs').createLocator(owl,launcher,note):undefined;
-  note('trial',{model,unitMs,locator:size,engine,backend:profile,grounding,profile:keyboard?'linux-document':'linux-vision',hz:10,wav_sha256:createHash('sha256').update(wav).digest('hex')});
+  note('trial',{model,unitMs,locator:size,engine,backend:profile,grounding,quiet,profile:keyboard?'linux-document':'linux-vision',hz:10,wav_sha256:createHash('sha256').update(wav).digest('hex')});
   try{
-    const outcome=await runPixels({manifest:'isolated',wav,note,signal:control.signal,x11:{executable:launcher,unitMs,locator,profile,grounding,keyboard,originalClock:clock==='original'}});
+    const outcome=await runPixels({manifest:'isolated',wav,note,signal:control.signal,x11:{executable:launcher,unitMs,locator,profile,grounding,keyboard,quiet,originalClock:clock==='original'}});
     // A terminal action and an accepted stream are never a task grade.
     console.log(JSON.stringify(outcome));
   }finally{clearInterval(watcher);fs.closeSync(log)}

@@ -78,7 +78,11 @@ class Realtime {
    ensure(allowed&&(transport?[1,5,10]:[1,5]).includes(hz)&&Array.isArray(tools)&&tools.every(t=>allowed.includes(t.name)),'invalid policy');
    ensure(!omni||verified||((scope==='pixels'||overlap||liveInput)&&transport&&hz===10),'invalid Omni profile');
    ensure(!overlap||(omni&&unitMs===1000),'invalid overlap profile');
-   ensure(!quiet||overlap||verified||(liveInput&&omni),'quiet mode requires a bounded overlap session or patched live input');
+   // Only the bounded document keyboard profile may opt out of narration
+   // on the live pixel route. Require the existing explicit grant below.
+   const keyboard=scope==='pixels'&&omni&&unitMs===1000&&tools.length===4&&
+     ['switch_app','key','type','finish'].every(name=>tools.some(t=>t.name===name));
+   ensure(!quiet||overlap||verified||(liveInput&&omni)||keyboard,'quiet mode requires a bounded action session');
    this.listenUnits=liveInput?601:quietUnits;
    this.quiet=quiet;
    this.overlap=overlap;
