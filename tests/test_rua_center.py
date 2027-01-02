@@ -4,7 +4,24 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from scripts.rua.center import center
+from scripts.rua.camera import grip_crop
+from scripts.rua.center import ColorMismatch, center
+
+
+class GripCropTest(unittest.TestCase):
+    def test_tip_stays_centered_at_all_four_edges(self):
+        for x, z, u, v in ((-520, 240, 96, 256), (520, 240, 928, 256),
+                           (0, 440, 512, 96), (0, 40, 512, 416)):
+            image = Image.new("RGB", (1024, 512), "gray")
+            image.putpixel((u, v), (255, 0, 0))
+            crop = grip_crop(image, [x, 0, z], 640)
+            self.assertEqual(crop.size, (192, 192))
+            self.assertEqual(crop.getpixel((96, 96)), (255, 0, 0))
+
+    def test_rejects_one_pixel_overflow_and_outer_pick_limits(self):
+        image = Image.new("RGB", (1024, 512), "gray")
+        for x, z in ((-521, 240), (521, 240), (0, 441), (0, 39), (-550, 240), (550, 240)):
+            self.assertIsNone(grip_crop(image, [x, 0, z], 640))
 
 
 class CenterTest(unittest.TestCase):
@@ -39,8 +56,11 @@ class CenterTest(unittest.TestCase):
     def test_color_can_veto_but_never_resolve_a_competing_region(self):
         image = Image.fromarray(self.rgb)
         self.assertEqual(center(image, 350, 500, 160, "blue"), {"x": 250, "y": 500})
-        self.assertIsNone(center(image, 350, 500, 160, "red"))
-        self.assertIsNone(center(image, 750, 500, 96, "blue"))
+        with self.assertRaises(ColorMismatch):
+            center(image, 350, 500, 160, "red")
+        with self.assertRaises(ColorMismatch):
+            center(image, 750, 500, 96, "blue")
+        self.assertIsNone(center(image, 500, 500, 96, "blue"))
         self.rgb[236:276, 436:476] = [156, 82, 32]
         self.assertIsNone(center(Image.fromarray(self.rgb), 350, 500, 160, "blue"))
 

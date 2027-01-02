@@ -152,12 +152,15 @@ test('a front miss refreshes only the observation after an acknowledged pick',as
 });
 
 test('front refresh is bounded, shares the capture budget and rechecks the grip',async()=>{
+  const {ParcelColorError}=await import('../scripts/rua/camera.mjs');
   const miss=new PickTargetError('Missing parcel');
   const outside={name:'pick',args:{x:500,y:0}};
   for(const [prior,error,slip,pattern,expected] of [
     [[],miss,false,/Missing parcel/,2],
     [[outside,{name:'observe',args:{}}],miss,false,/budget/,1],
     [[],Error('Camera transport'),false,/Camera transport/,1],
+    [[],new ParcelColorError(),false,/Parcel color mismatch/,1],
+    [[],Error('Grip crop outside camera frame'),false,/outside camera frame/,1],
     [[],miss,true,/Unconfirmed lifted grip/,1]
   ]){
     let reads=0;

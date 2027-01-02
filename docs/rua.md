@@ -237,11 +237,11 @@ node scripts/rua/autonomous.mjs --python "$py" --skills --centered --suite --hol
 
 ### Inspecting the gripper before placement
 
-In the paused pilot the arm can hide a lifted parcel in the overhead image. With `--grip-view`, a pick receipt leads to a new view from a fixed front camera. The local renderer crops 192 × 192 pixels around the measured tip using the same scale as the overhead camera. It does not use object positions to choose the crop.
+In the paused pilot the arm can hide a lifted parcel in the overhead image. With `--grip-view`, a pick receipt leads to a new view from a fixed front camera. The local renderer crops 192 × 192 pixels around the measured tip using the same scale as the overhead camera. It does not use object positions to choose the crop. Both paused and live runs reject a crop that extends beyond the frame. This keeps the tip at the center of every accepted crop.
 
 The host requires one isolated region of the requested hue within 65 normalized units of the crop center, a closed jaw command, a measured gap of 25–75 mm and a tip height of 220–260 mm. These are fixture-specific vetoes. The model sees the crop and readings, then chooses `place` for the authorized bin or `stop_transfer`. Silence and refusal keep the gripper closed. The controller checks the live gap again at release, in addition to its original destination and frame checks. Only the independent E4 judge can confirm delivery.
 
-If the front crop has no isolated target, the paused pilot may read the arm state and capture a new crop once within the shared budget. A second miss, an off-center target or a camera error stops placement. The results below predate this retry.
+If the front crop has no isolated target, the paused pilot may read the arm state and capture a new crop once within the shared budget. A second miss, an off-center target or a camera error stops placement. When an isolated candidate fails the requested color check, both planners stop immediately, even before pickup. They never widen the crop or retry on a color mismatch. The results below predate these changes.
 
 | Matched start images | Overhead planner | Front inspection | Model calls, overhead → front |
 |---|---:|---:|---:|

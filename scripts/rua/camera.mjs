@@ -29,6 +29,9 @@ export async function beltView(python,jpeg){
 
 // A new observation may help. Transport and malformed input errors stay fatal.
 export class PickTargetError extends Error {}
+export class ParcelColorError extends Error {
+  constructor(){super('Parcel color mismatch')}
+}
 
 export async function center(python,jpeg,{x,y},wide=false,color){
   const args=[String(x),String(y),wide?'160':'96'];
@@ -36,6 +39,7 @@ export async function center(python,jpeg,{x,y},wide=false,color){
   const output=await run(python,'./center.py',args,Buffer.from(jpeg,'base64'));
   const refined=JSON.parse(output);
   if(refined===null)throw new PickTargetError('No isolated parcel near point');
+  if(refined.error==='color_mismatch')throw new ParcelColorError();
   return refined;
 }
 
@@ -61,6 +65,7 @@ export async function openCamera(python,scene){
   child.stdin.on('error',fail);
   child.once('exit',()=>fail(Error('Camera exited')));
   lines.on('line',jpeg=>{
+    if(pending&&jpeg==='grip_out_of_frame')return pending.reject(Error('Grip crop outside camera frame'));
     if(!pending||!jpeg.startsWith('/9j/'))return fail(Error('Unexpected camera output'));
     pending.resolve(jpeg);
   });
