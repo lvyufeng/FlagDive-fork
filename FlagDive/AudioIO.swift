@@ -177,11 +177,15 @@ final class AudioIO {
             return noErr
         }
         engine.attach(sink)
+        #if compiler(>=6.4)
         if #available(macOS 27, *) {
             try engine.connectNode(input, to: sink, format: source)
         } else {
             engine.connect(input, to: sink, format: source)
         }
+        #else
+        engine.connect(input, to: sink, format: source)
+        #endif
         return stream
     }
 
@@ -197,11 +201,15 @@ final class AudioIO {
         }
         let player = AVAudioPlayerNode()
         engine.attach(player)
+        #if compiler(>=6.4)
         if #available(macOS 27, *) {
             try engine.connectNode(player, to: engine.mainMixerNode, format: format)
         } else {
             engine.connect(player, to: engine.mainMixerNode, format: format)
         }
+        #else
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        #endif
         engine.prepare()
         do {
             try engine.start()
@@ -276,12 +284,16 @@ final class AudioIO {
             }
         }
         if !player.isPlaying {
+            #if compiler(>=6.4)
             if #available(macOS 27, *) {
                 do { try player.playAudio() }
                 catch { fail(error.localizedDescription) }
             } else {
                 player.play()
             }
+            #else
+            player.play()
+            #endif
         }
     }
 
