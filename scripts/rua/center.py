@@ -6,6 +6,10 @@ import numpy as np
 from PIL import Image
 
 
+class ColorMismatch(ValueError):
+    """An isolated candidate failed the requested hue check."""
+
+
 def center(image, x, y, radius=96, color=None):
     # First require one complete local region, independent of the requested hue.
     width, height = image.size
@@ -22,11 +26,15 @@ def center(image, x, y, radius=96, color=None):
         rgb = np.median(crop[rows, cols], axis=0)
         channel = {"red": 0, "blue": 2}[color]
         if rgb[channel] - max(np.delete(rgb, channel)) <= 45:
-            return None
+            raise ColorMismatch("Parcel color mismatch")
     return dict(x=round((u-radius+cols.mean()+.5)*1000/width),
                 y=round((v-radius+rows.mean()+.5)*1000/height))
 
 
 if __name__ == "__main__":
     with Image.open(sys.stdin.buffer) as rgb:
-        print(json.dumps(center(rgb, *map(int, sys.argv[1:4]), color=sys.argv[4] if len(sys.argv) == 5 else None)))
+        try:
+            result = center(rgb, *map(int, sys.argv[1:4]), color=sys.argv[4] if len(sys.argv) == 5 else None)
+        except ColorMismatch:
+            result = {"error": "color_mismatch"}
+        print(json.dumps(result))

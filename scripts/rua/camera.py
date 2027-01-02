@@ -5,8 +5,18 @@ import json
 import sys
 from xml.etree import ElementTree as ET
 
-import mujoco
 from PIL import Image
+
+
+def grip_crop(image, tip, span_y):
+    """Keep the measured tip centered. Reject any crop that would need padding."""
+    width, height = image.size
+    scale = height / span_y
+    u = round(width / 2 + tip[0] * scale)
+    v = round(height / 2 + (240 - tip[2]) * scale)
+    if not (96 <= u <= width - 96 and 96 <= v <= height - 96):
+        return None
+    return image.crop((u - 96, v - 96, u + 96, v + 96))
 
 
 def main():
@@ -14,6 +24,8 @@ def main():
         from innata_belt import belt_image
         belt_image(sys.stdin.buffer.read()).save(sys.stdout.buffer, "JPEG", quality=95)
         return
+    import mujoco
+
     stream = sys.argv[1:] == ["--stream"]
     scene = json.loads(sys.stdin.readline())
     root = ET.fromstring(scene["xml"])
@@ -38,16 +50,18 @@ def main():
             renderer.update_scene(data, camera="front" if tip is not None else "overhead")
             image = Image.fromarray(renderer.render())
             if tip is not None:
-                scale = height / camera["spanY"]
-                u = round(width / 2 + tip[0] * scale)
-                v = round(height / 2 + (240 - tip[2]) * scale)
-                image = image.crop((u - 96, v - 96, u + 96, v + 96))
-            if not stream:
+                image = grip_crop(image, tip, camera["spanY"])
+            if image is None:
+                if not stream:
+                    raise ValueError("Grip crop outside camera frame")
+                print("grip_out_of_frame", flush=True)
+            elif not stream:
                 image.save(sys.stdout.buffer, "JPEG", quality=95)
                 return
-            output = io.BytesIO()
-            image.save(output, "JPEG", quality=95)
-            print(base64.b64encode(output.getvalue()).decode("ascii"), flush=True)
+            else:
+                output = io.BytesIO()
+                image.save(output, "JPEG", quality=95)
+                print(base64.b64encode(output.getvalue()).decode("ascii"), flush=True)
             line = sys.stdin.readline()
             if not line:
                 return

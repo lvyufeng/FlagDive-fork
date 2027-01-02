@@ -46,7 +46,7 @@ function trial(options={}){
   const run=()=>runOrders({orders,driver,clock,row,onLift,signal:abort.signal,
     tick:async()=>{time+=10},
     camera:async()=>{assert(reading);return 'camera-'+time},
-    center:async(_,point)=>{assert(reading);time+=40;return point},
+    center:options.center??(async(_,point)=>{assert(reading);time+=40;return point}),
     async gripView(frame,color){
       assert(reading);
       observations.push({frame,color});
@@ -122,6 +122,20 @@ test('current order change precedes place proposal, stale edits and changes to d
     assert.equal(bad.releases(),1);
     assert.equal(bad.state.closed,true);
   }
+});
+
+test('an isolated wrong color stops a live pick without widening, replanning or moving',async()=>{
+  const {ParcelColorError}=await import('../scripts/rua/camera.mjs');
+  const widths=[];
+  const f=trial({center:async(jpeg,point,wide)=>{
+    widths.push(wide);
+    throw new ParcelColorError();
+  }});
+  await assert.rejects(f.run(),ParcelColorError);
+  assert.deepEqual(widths,[false]);
+  assert.deepEqual(f.commands,[]);
+  assert.deepEqual(f.row.verified,[]);
+  assert.equal(f.requests.length,2);
 });
 
 test('no release after cancellation, changed grip, stale inspection, refusal or wrong destination',async()=>{
