@@ -46,7 +46,14 @@ function trial(options={}){
     reading=true;
     try{return await fn()}finally{reading=false}
   }};
-  const run=()=>runOrders({orders,driver,clock,row,onLift,replan,signal:abort.signal,
+  const run=()=>runOrders({orders:options.orders??orders,driver,clock,row,onLift,replan,signal:abort.signal,
+    recoveryRounds:options.rounds,appendAfterFirst:options.appendAfterFirst,
+    readback:options.readback,
+    authorizeRecovery:options.authorize&&((request)=>{
+      assert(reading);
+      time+=1100;
+      return options.authorize(request,abort);
+    }),
     visible:options.visible&&((jpeg,color)=>{
       assert(reading);
       time+=60;
@@ -97,6 +104,122 @@ function trial(options={}){
   return {run,commands,requests,row,observations,verified,state,
     releases:()=>commands.filter(c=>c.name==='robot_grip'&&!c.args.closed).length};
 }
+
+const grant=({taskId,kind,generation,revision})=>({authorized:true,taskId,kind,generation,revision});
+const two=orders.slice(0,2);
+
+test('a trusted append preserves the first receipt, correction and arrival order',async()=>{
+  const f=trial({orders:two,onLift:({id,revision})=>id===7?{revision,id:42,bin:'B'}:null,
+    appendAfterFirst:request=>{
+      assert.equal(request.revision,1);
+      assert.deepEqual(request.verified.map(o=>o.id),[7]);
+      assert.deepEqual(request.pending.map(o=>o.id),[42]);
+      return {...grant(request),order:orders[2]};
+    },
+    readback:receipts=>receipts.length===1&&receipts[0].id===7});
+  const done=await f.run();
+  assert.deepEqual(done.map(o=>[o.id,o.bin,o.revision]),[[7,'A',1],[42,'B',2],[19,'C',2]]);
+  assert.deepEqual(f.row.pending,[]);
+  assert.deepEqual(f.row.turns.map(t=>t.eligible),[[7,42],[42],[19]]);
+  assert.deepEqual(f.row.queueEvents.map(e=>[e.kind,e.order.id]),[['append',19]]);
+  assert.equal(f.releases(),3);
+});
+
+test('stale, duplicate and unverified append requests leave the verified prefix untouched',async()=>{
+  for(const [patch,readback,reason] of [
+    [{generation:-1},true,/stale/],[{revision:-1},true,/stale/],[{authorized:false},true,/authorization/],
+    [{order:orders[1]},true,/Invalid order/],[{},false,/readback/]
+  ]){
+    const f=trial({orders:two,readback:()=>readback,
+      appendAfterFirst:q=>({...grant(q),order:orders[2],...patch})});
+    await assert.rejects(f.run(),reason);
+    assert.equal(f.row.status,'paused');
+    assert.deepEqual(f.row.verified.map(o=>o.id),[7]);
+    assert.deepEqual(f.row.pending.map(o=>o.id),[42]);
+    assert.equal(f.releases(),1);
+    assert.deepEqual(f.row.queueEvents,[]);
+  }
+});
+
+test('fresh recovery rounds preserve the confirmed prefix, target revision and miss history',async()=>{
+  let checks=0;
+  const calls=[];
+  const f=trial({orders:two,replan:true,rounds:2,visible:()=>![2,3].includes(++checks),
+    authorize:request=>{
+      calls.push(request);
+      assert.equal(request.failures[0].id,42);
+      assert.equal(request.failures[0].history.length,request.round+1);
+      assert.deepEqual(request.pending.map(o=>[o.id,o.bin]),[[42,'B']]);
+      request.pending[0].bin='C';
+      return grant(request);
+    },readback:confirmed=>confirmed.length===1&&confirmed[0].id===7,
+    onLift:({id,revision})=>id===7?{id:42,bin:'B',revision}:null});
+  const done=await f.run();
+  assert.deepEqual(done.map(o=>[o.id,o.bin]),[[7,'A'],[42,'B']]);
+  assert.deepEqual(calls.map(c=>[c.revision,c.round]),[[1,0],[1,1]]);
+  assert.ok(calls[1].generation>calls[0].generation);
+  const frames=f.row.turns.slice(1).map(t=>t.recheck);
+  assert.equal(frames.length,3);
+  assert.ok(frames.every((v,i)=>!i||v.ms>frames[i-1].ms&&v.frame>frames[i-1].frame));
+  assert.equal(f.row.failures[0].history.length,2);
+  assert.equal(f.requests.length,6);
+  assert.equal(f.releases(),2);
+});
+
+test('recovery rejects stale grants, refused readback, cancellation and exhausted rounds',async()=>{
+  for(const [authorize,readback,reason] of [
+    [q=>({...grant(q),generation:-1}),true,/stale/],
+    [q=>({...grant(q),taskId:'other-task'}),true,/stale/],
+    [q=>({...grant(q),kind:'append'}),true,/stale/],
+    [q=>({...grant(q),revision:2}),true,/stale/],
+    [grant,false,/readback/],
+    [(q,abort)=>{abort.abort();return grant(q)},true,/abort/i],
+    [grant,true,/No visible pending target/]
+  ]){
+    const f=trial({replan:true,rounds:1,authorize,readback:()=>readback,visible:()=>false});
+    await assert.rejects(f.run(),reason);
+    assert.deepEqual(f.commands,[]);
+    assert.equal(f.requests.length,1);
+    assert.equal(f.row.turns.length,authorize===grant&&readback?2:1);
+  }
+});
+
+test('no recovery after a lost receipt, unverified delivery or attempted return motion',async()=>{
+  for(const fault of ['lost','unknown','return']){
+    let n=0;
+    const f=trial({replan:true,rounds:2,fault,readback:()=>true,
+      visible:()=>fault!=='return'||++n<3,
+      authorize:()=>assert.fail('No authorization after commands')});
+    await assert.rejects(f.run(),/Lost release receipt|Effect not verified|Observation budget exhausted/);
+    assert.deepEqual(f.row.queueEvents,[]);
+    assert.equal(f.releases(),fault==='unknown'?2:1);
+  }
+});
+
+test('two resumed rounds do not replace the original per-order policy or its exhausted budget',async()=>{
+  let checks=0;
+  const f=trial({orders:two,replan:true,rounds:3,authorize:grant,readback:()=>true,
+    sequence:[7,7,7],visible:()=>[4,5,9,10].includes(++checks)});
+  await assert.rejects(f.run(),/Observation budget exhausted/);
+  assert.equal(checks,11);
+  assert.deepEqual(f.row.turns.map(t=>t.round),[0,1,2]);
+  assert.deepEqual(f.row.queueEvents.map(e=>e.kind),['resume','resume']);
+  assert.equal(f.requests.length,3);
+  assert.deepEqual(f.commands,[]);
+});
+
+test('an append callback cannot run before verification and an interrupted grant cannot restart',async()=>{
+  const unverified=trial({orders:two,fault:'lost',readback:()=>true,
+    appendAfterFirst:()=>assert.fail('No order admission after a lost receipt')});
+  await assert.rejects(unverified.run(),/Lost release receipt/);
+  assert.deepEqual(unverified.row.queueEvents,[]);
+  const f=trial({orders:two,replan:true,rounds:1,visible:()=>false,
+    authorize:(request,abort)=>{abort.abort();return grant(request)},
+    readback:()=>assert.fail('Cancelled grants cannot request readback')});
+  await assert.rejects(f.run(),/abort/i);
+  assert.equal(f.row.status,'cancelled');
+  assert.deepEqual(f.commands,[]);
+});
 
 test('manifest validation and eligibility protect parcel identity before motion',async()=>{
   for(const bad of [[],[...orders,orders[0]],[orders[0],orders[2]],

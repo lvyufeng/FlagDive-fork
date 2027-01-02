@@ -40,6 +40,9 @@ class CenterTest(unittest.TestCase):
         self.assertEqual(center(image, 250, 500, color="blue"), {"x": 250, "y": 500})
         with self.assertRaises(ColorMismatch):
             center(image, 250, 500, color="red")
+        occlude_belt(image, full=True)
+        self.assertFalse(belt_visible(image, "blue"))
+        self.assertFalse(belt_visible(image, "red"))
 
     def test_visibility_excludes_bins_and_rejects_weak_or_sparse_color(self):
         image = Image.new("RGB", (1024, 512), "gray")

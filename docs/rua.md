@@ -341,6 +341,29 @@ In every pair the first selection was red. Same-order retries exhausted the obse
 
 These results measure the combined RGB filter and model choice on three familiar seeds. The comparison does not test waiting five seconds or generalization to other colors. An earlier version allowed all eligible IDs on reselection and delivered the remaining parcel in one of three removal runs. That observation informed the filtered menu. Both flags remain opt-in.
 
+### Resuming a blocked queue and accepting a later order
+
+The optional recovery loop runs inside one live simulation. Use `--recovery-rounds N` with `--replan --check-belt` to allow up to three additional rounds per batch. The default is zero. The host can request another round only when a fresh visibility check found no available target **before any command in that step**, including the return to the belt. Each order retains its original observation budget. A missing receipt, failed verification, operator cancellation or an explicit model stop cannot initiate recovery.
+
+The CLI waits 1.1 seconds per authorized round while the belt keeps moving. TaskState reconciles the verified prefix and the current step with a new generation. The host independently checks the entire sequence of lifts, openings, releases and settled bins, and requires an empty arm. Only a never-submitted step can be marked absent. Continuing requires a newer robot frame and image. History, pending orders and verified deliveries are local to this world.
+
+The host may append a third arrival after verifying the first of two initial orders. Use `--append-order` to supply its ID, fixture color and bin. The runtime validates the combined manifest and withholds the new ID until both initial deliveries are verified. Earlier corrections stay in effect. The two-order fault fixtures reject appends.
+
+For a custom host, `authorizeRecovery` and `appendAfterFirst` receive copies of pending orders, failures and verified receipts. Their grants must echo the task ID, operation, execution generation and order revision and explicitly authorize continuation. The append grant also supplies the new order. The independent `readback` callback must confirm the complete verified prefix and absence of extra effects. The model cannot grant these permissions. Output includes `failures` by order ID, `queueEvents`, `pending` and `verified`.
+
+The `blackout` fixture covers the whole belt for two seconds immediately after the first verified delivery. Run the following commands separately. The first should pause and return exit code 1.
+
+```sh
+pair='[{"id":1,"color":"red","bin":"C"},{"id":2,"color":"blue","bin":"B"}]'
+run_orders --seed 17 --orders "$pair" --fault blackout --replan --check-belt
+run_orders --seed 17 --orders "$pair" --fault blackout --replan --check-belt --recovery-rounds 2
+run_orders --seed 53 --append-order '{"id":99,"color":"blue","bin":"B"}' --redirect 2:C --replan --check-belt --recovery-rounds 3
+```
+
+[Fourteen live simulation runs](rua-order-rounds.csv) used the local MiniCPM-o 5.5 service with 200 ms units. The six `pair` rows compare zero and two additional rounds on seeds 17, 53 and 67. All three controls paused after delivering order 1 to C. With two rounds all three also delivered order 2 to B, for 6/6 verified orders versus 3/6. The recovery runs took 21.58–21.70 s each and used six model sessions. Each control took about 8.7 s and used three sessions before stopping.
+
+The pilot with both orders going to A paused after two extra rounds. On seed 17 the repeated two-round run also paused, while three rounds allowed both deliveries. The cause of the remaining visibility loss was not isolated. On seed 53, the appended-order trial paused with one verified order when recovery was disabled. With recovery enabled it used one round and delivered the corrected second order to C and new order 99 to B. With verification deliberately withheld after release, the runner credited no deliveries and requested no recovery. These tests cover a single simulator and a small set of known scenes.
+
 ## Real-time conveyor
 
 What happens when the belt keeps moving while MiniCPM-o thinks? The [live runner](../scripts/rua/live.mjs) uses the same four mixed-shape seeds as the paused experiment. These are repeat trials on familiar scenes. Only the first RGB image goes to the model. The controller has no item poses or feedback from the scorer. The overhead camera runs locally.

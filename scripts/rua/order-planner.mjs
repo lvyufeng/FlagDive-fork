@@ -8,6 +8,7 @@ import {createSkills,bins} from './skills.mjs';
 import {checkGripPoint,checkLiftedGrip,plausibleGap,skillPlanner,stopTransfer} from './skill-planner.mjs';
 import {visualAim} from './tracking.mjs';
 import {gripViewLimitX,PickTargetError} from './camera.mjs';
+import {orderRounds} from './order-rounds.mjs';
 
 const validBin=bin=>typeof bin==='string'&&Object.hasOwn(bins,bin);
 export function manifest(orders){
@@ -71,18 +72,22 @@ async function inspect({capture,clock,gripView,color,now},previous){
 }
 
 export async function runOrders({orders,driver,tick,clock,camera,center,gripView,propose,
-  verify,onLift,signal,row,replan=false,visible}){
+  verify,onLift,signal,row,replan=false,visible,recoveryRounds=0,authorizeRecovery,readback,appendAfterFirst}){
   if(typeof verify!=='function')throw Error('Missing placement verifier');
   const pending=manifest(orders);
+  if(appendAfterFirst&&pending.length!==2)throw Error('Append requires two initial orders');
+  const initialOrders=structuredClone(orders);
   const task=new TaskState({plan:pending.map(()=>({kind:'fulfill_order'}))});
   const now=driver.now;
   const skills=createSkills({moving:true,now,tick});
   // A deferred order keeps its own observation budget across turns.
-  const policies=new Map(pending.map(({id,color,bin})=>[id,
-    skillPlanner({skills,color,bin,moving:true,front:true,live:true})]));
+  const makePolicy=({color,bin})=>skillPlanner({skills,color,bin,moving:true,front:true,live:true});
+  const policies=new Map(pending.map(o=>[o.id,makePolicy(o)]));
   const done=[],turns=row.turns=[];
   let revision=0,serial=0,active,pose;
   const guard=()=>{signal?.throwIfAborted()};
+  const rounds=orderRounds({task,clock,guard,done,pending,row,recoveryRounds,authorizeRecovery,
+    readback,onVerified:appendAfterFirst,replan,visible});
   const robot=createRobot({driver,guard});
   const cancel=()=>{task.cancel();driver.hold()};
   const id=()=>String(++serial);
@@ -93,10 +98,15 @@ export async function runOrders({orders,driver,tick,clock,camera,center,gripView
     if(!request.tools.some(t=>t.name===result?.name))throw Error('Unexpected proposal');
     return result;
   }
-  async function execute(_step,{capture:read,dispatch}){
-    const turn={revision,choices:[],tracks:[]};
+  async function execute(_step,{capture:read,dispatch:submit}){
+    const {round,previous}=rounds.begin();
+    const dispatch=command=>{
+      rounds.submitted();
+      return submit(command);
+    };
+    const turn={revision,round,generation:task.generation,choices:[],tracks:[]};
     turns.push(turn);
-    let latest;
+    let latest=previous;
     function capture(){
       latest=read();
       return latest;
@@ -133,7 +143,7 @@ export async function runOrders({orders,driver,tick,clock,camera,center,gripView
           turn.recheck={orderId:remaining.id,frame:frame.frame,ms:frame.captured_ms};
           return checkBelt(await camera(),remaining.color,turn.recheck);
         });
-        if(!present)throw Error('Remaining target not visible');
+        if(!present)rounds.waitForTarget('Remaining target not visible',latest,[remaining.id]);
       }
       const [x,y]=capture().tip_mm.map(Math.round);
       await send(x,y,240);
@@ -149,11 +159,11 @@ export async function runOrders({orders,driver,tick,clock,camera,center,gripView
         // A miss only reopens selection. Recheck every eligible color on
         // this image, including the one that was previously occluded.
         for(const order of ready){
-          if(!misses.length||await checkBelt(jpeg,order.color))offered.push(order);
+          if((!misses.length&&!previous)||await checkBelt(jpeg,order.color))offered.push(order);
         }
         const entry={offered:offered.map(o=>o.id)};
         if(frame)turn.selections.push(Object.assign(entry,{frame:frame.frame,ms:frame.captured_ms}));
-        if(!offered.length)throw Error('No visible pending target');
+        if(!offered.length)rounds.waitForTarget('No visible pending target',frame,turn.eligible);
         const choice=await decide({...selection(offered,done,misses),jpeg});
         Object.assign(entry,{name:choice.name,id:choice.args?.id});
         return choice;
@@ -189,6 +199,7 @@ export async function runOrders({orders,driver,tick,clock,camera,center,gripView
         return {frame,jpeg,choice};
       });
       if(!initial){
+        rounds.miss(orderId,'insufficient color',latest);
         policy.missingTarget();
         await reconsider(orderId);
         continue;
@@ -213,6 +224,7 @@ export async function runOrders({orders,driver,tick,clock,camera,center,gripView
             }
           }})});
       if(receipt!==null)break;
+      rounds.miss(orderId,'localization rejected',latest);
       // Only a bounded, pre-dispatch rejection can return null. Never
       // catch errors from a move, a grip check or an unknown receipt here.
       await reconsider(orderId);
@@ -262,15 +274,29 @@ export async function runOrders({orders,driver,tick,clock,camera,center,gripView
     signal?.addEventListener('abort',cancel,{once:true});
     while(pending.length){
       active=pose=null;
-      const result=await robot.run({task,generation:task.generation,index:done.length,model,execute,
-        allowRelease:(_,live)=>!!pose&&plausibleGap(live)&&pose.every((v,i)=>Math.abs(v-live.tip_mm[i])<4),
-        verify:(_,receipt)=>verify(structuredClone(receipt),structuredClone(done))});
+      let result;
+      try{
+        result=await robot.run({task,generation:task.generation,index:done.length,model,execute,
+          allowRelease:(_,live)=>!!pose&&plausibleGap(live)&&pose.every((v,i)=>Math.abs(v-live.tip_mm[i])<4),
+          verify:(_,receipt)=>verify(structuredClone(receipt),structuredClone(done))});
+      }catch(error){
+        await rounds.resume(error,revision);
+        continue;
+      }
       done.push(result);
       pending.splice(pending.indexOf(active),1);
+      rounds.confirmed();
+      const extra=await rounds.append(revision,order=>manifest([...initialOrders,order]).at(-1));
+      if(extra){
+        pending.push(extra);
+        policies.set(extra.id,makePolicy(extra));
+        revision++;
+      }
     }
     return done;
   }finally{
     signal?.removeEventListener('abort',cancel);
-    Object.assign(row,{status:task.snapshot().status,verified:structuredClone(done),revision});
+    Object.assign(row,{status:task.snapshot().status,verified:structuredClone(done),revision,
+      pending:structuredClone(pending),failures:rounds.memory()});
   }
 }

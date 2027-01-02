@@ -1,7 +1,7 @@
 // Two-order simulation fixture. The intervention is fixed to arrival zero,
 // regardless of which ID the model selected. No fixture data goes to Pi.
 export function visibilityTrial(game,kind,row){
-  if(!['occlusion','removal'].includes(kind)||game.spawned!==2)
+  if(!['occlusion','removal','blackout'].includes(kind)||game.spawned!==2)
     throw Error('Expected a two-parcel visibility trial');
   // Do not let a third same-color arrival stand in for a missing order.
   game.cfg={...game.cfg,n:2};
@@ -9,7 +9,7 @@ export function visibilityTrial(game,kind,row){
   const fault=row.fault={kind,maskedFrames:0};
   return {
     afterSelection(){
-      if(fault.startMs!==undefined)return;
+      if(kind==='blackout'||fault.startMs!==undefined)return;
       if(game.closed||game.held!=null||game.classify(0)!=='belt')throw Error('Invalid intervention state');
       fault.startMs=ms();
       if(kind==='removal'){
@@ -19,10 +19,14 @@ export function visibilityTrial(game,kind,row){
         game.data.qvel.fill(0,v,v+6);
       }
     },
+    afterDelivery(){
+      if(kind==='blackout'&&fault.startMs===undefined)fault.startMs=ms();
+    },
     occluded(){
-      if(kind!=='occlusion'||fault.startMs===undefined||ms()-fault.startMs>=5000)return false;
+      const blackout=kind==='blackout';
+      if(kind==='removal'||fault.startMs===undefined||ms()-fault.startMs>=(blackout?2000:5000))return false;
       fault.maskedFrames++;
-      return true;
+      return blackout?'full':true;
     }
   };
 }

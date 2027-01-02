@@ -20,12 +20,20 @@ const {values}=parseArgs({options:{
   seed:{type:'string',default:'17'},orders:{type:'string'},redirect:{type:'string'},
   'delay-ms':{type:'string',default:'0'},unconfirmed:{type:'boolean'},voice:{type:'string'},
   replan:{type:'boolean'},'miss-first':{type:'boolean'},
-  'check-belt':{type:'boolean'},fault:{type:'string'}
+  'check-belt':{type:'boolean'},fault:{type:'string'},
+  'recovery-rounds':{type:'string',default:'0'},'append-order':{type:'string'}
 }});
 const seed=Number(values.seed),delay=Number(values['delay-ms']);
 const fault=values.fault;
-if(fault!==undefined&&(!['occlusion','removal'].includes(fault)||values['miss-first']))
-  throw Error('Choose occlusion or removal without --miss-first');
+if(fault!==undefined&&(!['occlusion','removal','blackout'].includes(fault)||values['miss-first']))
+  throw Error('Choose occlusion, removal or blackout without --miss-first');
+const recoveryRounds=Number(values['recovery-rounds']);
+if(!/^[0-3]$/.test(values['recovery-rounds'])||
+    (recoveryRounds&&(!values.replan||!values['check-belt'])))
+  throw Error('Use 0–3 recovery rounds with --replan --check-belt');
+const append=values['append-order']!==undefined;
+if(append&&fault)throw Error('Two-order visibility trials cannot append orders');
+const extra=append?JSON.parse(values['append-order']):null;
 const scene=scenes.find(s=>s[0]===seed);
 // Start shortly after the second arrival so deferral can be feasible.
 const ticks=scene&&(fault?1650:scene[1]);
@@ -33,9 +41,11 @@ if(!ticks||!Number.isInteger(delay)||delay<0||delay>5000||
    !/^\d{1,5}$/.test(values.port)||+values.port<1||+values.port>65535)throw Error('Invalid E4 settings');
 const colors=queueColors(seed);
 const orders=values.orders===undefined?
-  colors.slice(0,fault?2:colors.length).map((color,i)=>({id:i+1,color,bin:['A','A','C'][i]})):JSON.parse(values.orders);
+  colors.slice(0,fault||append?2:colors.length).map((color,i)=>({id:i+1,color,bin:['A','A','C'][i]})):JSON.parse(values.orders);
 if(manifest(orders).some(o=>colors[o.item]!==o.color))throw Error('Manifest does not match arrival colors');
 if(fault&&orders.length!==2)throw Error('Visibility trials require two orders');
+if(append&&(orders.length!==2||manifest([...orders,extra])[2].color!==colors[2]))
+  throw Error('Expected a matching third arrival after two orders');
 const redirect=values.redirect?.match(/^(\d+):([ABC])$/);
 if(values.redirect!==undefined&&(!redirect||!orders.some(o=>o.id===+redirect[1])))
   throw Error('Invalid redirect');
@@ -49,6 +59,8 @@ const row={seed,ticks,orders,delay,unconfirmed:!!values.unconfirmed,calls:0,ok:f
 row.replan=!!values.replan;
 row.missFirst=!!values['miss-first'];
 row.checkBelt=!!values['check-belt'];
+row.recoveryRounds=recoveryRounds;
+row.expected=orders.length+Number(append);
 let camera,clock;
 try{
   prepare(game,ticks,true,true);
@@ -59,7 +71,23 @@ try{
   clock=realClock(game);
   const driver=e4Driver(game,undefined,clock);
   let delayed=false,redirected=false;
-  await runOrders({orders,driver,clock,row,replan:row.replan,
+  function readback(all){
+    const events=game.events.filter(e=>['lift','release'].includes(e.type)||e.type==='grip'&&!e.closed);
+    return !game.report&&!game.closed&&game.held===null&&events.length===all.length*3&&
+      all.every(({item,color,bin},i)=>{
+        const [lift,open,release]=events.slice(i*3,i*3+3);
+        return lift.type==='lift'&&lift.item===item&&open.type==='grip'&&
+          release.type==='release'&&release.item===item&&game.items[item].color===color&&game.settled[item]===bin;
+      });
+  }
+  await runOrders({orders,driver,clock,row,replan:row.replan,recoveryRounds,readback,
+    // The CLI grants only the requested number of simulation-only rounds.
+    async authorizeRecovery({taskId,kind,generation,revision,round}){
+      await sleep(1100);
+      return {taskId,kind,generation,revision,authorized:round<recoveryRounds};
+    },
+    appendAfterFirst:append?({taskId,kind,generation,revision})=>
+      ({taskId,kind,generation,revision,authorized:true,order:extra}):undefined,
     async tick(){
       await clock.beforeTick();
       if(game.report)throw Error('Simulation ended');
@@ -104,18 +132,12 @@ try{
       }
     },
     verify(receipt,previous){
-      if(values.unconfirmed)return false;
-      const all=[...previous,receipt];
-      const events=game.events.filter(e=>['lift','release'].includes(e.type)||e.type==='grip'&&!e.closed);
-      return !game.closed&&game.held===null&&events.length===all.length*3&&
-        all.every(({item,color,bin},i)=>{
-          const [lift,open,release]=events.slice(i*3,i*3+3);
-          return lift.type==='lift'&&lift.item===item&&open.type==='grip'&&
-            release.type==='release'&&release.item===item&&game.items[item].color===color&&game.settled[item]===bin;
-        });
+      if(values.unconfirmed||!readback([...previous,receipt]))return false;
+      trial?.afterDelivery();
+      return true;
     }
   });
-  row.ok=row.status==='complete'&&row.verified.length===orders.length;
+  row.ok=row.status==='complete'&&row.verified.length===row.expected;
 }catch(error){
   row.error=error.message.slice(0,160);
 }finally{
