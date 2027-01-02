@@ -42,7 +42,7 @@ def screen(seat, audit=None):
     return before[1], base64.b64encode(buf.getvalue()).decode()
 
 
-def prepare(folder, state, seed):
+def prepare(folder, state, seed, *, native=False, editor_app='mousepad'):
     places, codes = material(seed)
     source = folder / 'source.html'
     source.write_text(fixture.page(places, codes, False))
@@ -52,7 +52,8 @@ def prepare(folder, state, seed):
     grant = folder / 'grant.json'
     fixture.call('mousemove', 2, 2)
     left, right = (12, 966) if int(seed, 16) % 2 else (966, 12)
-    editor = fixture.launch(state, folder, ['mousepad', '--disable-server', str(dest)], 'editor', right, 920)
+    launch = {'mousepad': ['mousepad', '--disable-server'], 'pluma': ['pluma']}[editor_app]
+    editor = fixture.launch(state, folder, [*launch, str(dest)], 'editor', right, 920)
     browser = fixture.launch(state, folder, ['chromium', '--no-first-run', '--no-default-browser-check',
         '--disable-background-networking', '--disable-sync', '--password-store=basic', '--disable-features=Translate',
         '--proxy-server=http://127.0.0.1:1', '--user-data-dir='+str(folder/'profile'),
@@ -63,19 +64,30 @@ def prepare(folder, state, seed):
         raise RuntimeError('unexpected launch focus')
     grant.write_text(json.dumps(dict(token=secrets.token_hex(16), windows=state['windows'],
                                      write=editor, expires=time.time()+55)))
-    return Desktop(grant), grant, editor, dest, places, codes
+    return Desktop(grant, document_only=native), grant, editor, dest, places, codes
 
 
 def serve(folder, state):
     initial = json.loads(sys.stdin.readline())
-    seat, grant, editor, dest, places, codes = prepare(folder, state, initial['seed'])
-    # The action protocol never carries this bit. Attach it to the file
-    # judge only after revocation, indexed by the actual post count.
+    seat, grant, editor, dest, places, codes = prepare(
+        folder, state, initial['seed'], native=initial.get('native') is True,
+        editor_app=initial.get('editor', 'mousepad'))
+    keyboard = initial.get('keyboard') is True
+    if initial.get('front') == 'editor':
+        fixture.call('windowactivate', '--sync', editor)
+        time.sleep(.35)
+        if seat.check()[0] != editor:
+            raise RuntimeError('unexpected editor focus')
+    # Let transient startup notices expire before the paired screenshot.
+    # Window audit data stays with the file judge until revocation. The
+    # opt-in native result is a separate check of the actual input target.
+    time.sleep(2)
     audit = [] if initial.get('audit') is True else None
     stamp, jpeg = screen(seat, audit)
     def send(**data):
         print(json.dumps(data), flush=True)
-    send(jpeg=jpeg)
+    refreshed = False
+    send(jpeg=jpeg, grant=('keyboard' if keyboard else 'native') if seat.document_only else 'pixels')
     count = 0
     for line in sys.stdin:
         message = json.loads(line)
@@ -86,12 +98,30 @@ def serve(folder, state):
             send(final=sha256(data).hexdigest(), size=len(data), count=count,
                  keys=places, codes=codes, **({'writable': audit} if audit is not None else {}))
             return
+        if seat.document_only and message == {'focus': True}:
+            send(content=seat.document_focused(stamp) if screen(seat) == (stamp, jpeg) else None)
+            continue
+        if seat.document_only and message == {'refresh': True} and not refreshed:
+            refreshed = True
+            # Expired grants, a change of window, another keyboard owner or
+            # a dialog end the turn. A transient redraw gets one new view.
+            current, fresh = screen(seat)
+            if current != stamp or seat.obstructed(seat.check()[0]) or (
+                    seat.check()[0] == editor and not seat.document_focused(stamp)):
+                send(jpeg=None)
+                continue
+            jpeg = fresh
+            send(jpeg=jpeg)
+            continue
         if message == {'match': True}:
             send(same=screen(seat) == (stamp, jpeg))
             continue
         command = message['input']
         if not isinstance(command, dict) or set(command) - {'action', 'key', 'x', 'y', 'text'}:
             raise ValueError('unexpected input envelope')
+        if keyboard and command.get('action') == 'click':
+            send(blocked='seat_veto')
+            continue
         if count >= 8 or screen(seat) != (stamp, jpeg):
             send(blocked='stale_or_limit')
             continue
@@ -108,7 +138,7 @@ def serve(folder, state):
         count += 1
         time.sleep(.30)
         stamp, jpeg = screen(seat, audit)
-        send(jpeg=jpeg)
+        send(jpeg=jpeg, **(dict(documentFocus=seat.document_focused(stamp)) if seat.document_only else {}))
 
 
 def main(operation=serve):

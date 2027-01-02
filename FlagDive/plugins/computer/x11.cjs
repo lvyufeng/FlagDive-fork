@@ -18,6 +18,38 @@ function restrictTools(declarations){
     return tool;
   });
 }
+// Describe the operator's document-only grant without implying support
+// for general desktop shortcuts. This type tool targets document content only.
+function permissions(writable){
+  return '操作权限：'+(writable?'当前焦点在可写正文。':'当前焦点不可写。')+
+    'key 的 alt+tab 可切换窗口。仅当 document_focus 为 true 时能用 type 直接输入屏幕读出的原文、用 ctrl+s 保存。无剪贴板权限。每次只调用一个工具，核对回执和新画面。';
+}
+function documentGrant(readFocus,{pointer=false}={}){
+  if(typeof readFocus!=='function'||typeof pointer!=='boolean')throw Error('Invalid document grant');
+  return {slotGuidance:true,
+    restrictTools:tools=>documentTools(tools,pointer),
+    initialContext:async()=>permissions(await readFocus()===true),
+    async documentFocus(input,jpeg){
+      const writable=await readFocus(jpeg);
+      if(typeof writable!=='boolean')throw Error('scene_changed');
+      if(!writable&&input.action!=='TYPING'&&input.keys?.join('+')!=='alt+tab')
+        throw Error('field_mismatch_refocus');
+      return writable;
+    }};
+
+}
+function documentTools(declarations,pointer){
+  const granted=restrictTools(declarations).filter(t=>pointer||t.name!=='click');
+  for(const tool of granted){
+    if(tool.name==='key')tool.description='Only alt+tab (change window), ctrl+s (save), ctrl+a, ctrl+z, backspace. No clipboard shortcuts.';
+    if(tool.name==='type'){
+      tool.description='Enter literal text in the focused document. Clipboard unavailable.';
+      tool.parameters.required=['text'];
+      tool.parameters.properties={text:tool.parameters.properties.text};
+    }
+  }
+  return granted;
+}
 // All native actions have zero or one required argument. No task text,
 // application identity or target coordinates in the tool definitions.
 function tools(locate=false){
@@ -89,4 +121,4 @@ function receipt(action,changed,denied=false){
   return {action,posted:!denied,window_changed:changed,
     request:denied?'未执行。看当前画面重新选择可用操作。':'查看新画面，任务未完成就立即调用下一步工具，已完成则调用 finish。'};
 }
-module.exports={tools,command,receipt,ClickReview,clickReceipt,restrictTools,keyDenial};
+module.exports={tools,command,receipt,ClickReview,clickReceipt,restrictTools,documentGrant,keyDenial};

@@ -45,6 +45,7 @@ function receipt(result){
     return denial;
   }
   const facts={action,posted,window_changed,point,local_change,status};
+  if(typeof result.document_focus==='boolean')facts.document_focus=result.document_focus;
   if(review==='no_visible_progress_reassess'&&status==='screen_unchanged'&&
       ['move','click','drag','key','type','hold','release'].includes(action))facts.review=review;
   if(action==='key'&&status==='screen_unchanged'&&review==='same_key_twice_no_visible_change_reassess')

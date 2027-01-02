@@ -33,9 +33,12 @@ function grant(input){
   try{x11.command(command.action,command)}catch{throw Error('outside_input_grant')}
 }
 
-async function run(seed,city,mode,scope='broad'){
+async function run(seed,city,mode,scope='broad',editor='mousepad',second,front='source'){
   assert.match(seed,/^[a-f0-9]{16}$/);
-  const reserve=mode==='reserve'||mode==='resume'||mode==='scoped';
+  assert.ok(['mousepad','pluma'].includes(editor)&&['source','editor'].includes(front));
+  assert.ok(!second||cities.includes(second)&&city!==second);
+  const native=['native','keyboard'].includes(mode);
+  const reserve=native||mode==='reserve'||mode==='resume'||mode==='scoped';
   const review=['review','limits'].includes(mode)||reserve;
   assert.ok(cities.includes(city)&&(['base','cold'].includes(mode)||review&&scope==='seat'));
   assert.ok(['broad','seat'].includes(scope));
@@ -52,12 +55,15 @@ async function run(seed,city,mode,scope='broad'){
     return JSON.parse(reply.value);
   }
   const cancel=new AbortController(),signal=cancel.signal;
-  const row={seed,city,mode,scope,posts:[],events:{},failures:[]};
+  const row={seed,city,mode,scope,editor,second,front,posts:[],events:{},failures:[]};
   const audit=process.env.FD_TRACE_SLOTS==='1'?require('./slot-audit.cjs').observe(row.slots=[]):null;
   const focus=process.env.FD_TRACE_FOCUS==='1';
   let sample;
   const note=(type,data)=>{
     audit?.note(type,data);
+    if(type==='pi.dispatch')(row.calls??=[]).push(data.name);
+    if(type==='decision.reobserved')row.refreshed=true;
+    if(type==='focus.native')(row.native??=[]).push(data);
     if(type==='field.resume')(row.resume??=[]).push({same:data.same,agrees:data.agrees});
     if(focus&&type==='focus.sample')sample=data;
     if(focus&&type==='field.resume'){
@@ -100,12 +106,19 @@ async function run(seed,city,mode,scope='broad'){
         throw e;
       }
     }});
-  const actor=reviewedSession('请把浏览器里'+city+'的分站编号填入已打开的 Mousepad 文稿并保存，只写编号。',
-    note,cancel,transport,4,options);
+  if(native)Object.assign(options,x11.documentGrant(
+    async()=> (await exchange({focus:true})).content,{pointer:mode==='native'}),
+    {refreshView:async()=> (await exchange({refresh:true})).jpeg});
+  const app=editor==='pluma'?'Pluma':'Mousepad';
+  const instruction=second?
+    '请把浏览器里'+city+'和'+second+'的分站编号按这个顺序填入已打开的 '+app+' 文稿并保存，只写两个编号，中间用一个短横线连接。':
+    '请把浏览器里'+city+'的分站编号填入已打开的 '+app+' 文稿并保存，只写编号。';
+  const actor=reviewedSession(instruction,note,cancel,transport,4,options);
   const runtime=createRuntime({plugins:[{id:'computer',tools:()=>toolsFor('bound',options)}],note});
   const guard=new InputGuard(),shortcuts=new ShortcutGuard(),writes=new WriteFence();
   try{
-    const first=await exchange(focus?{seed,audit:true}:{seed});
+    const first=await exchange({seed,native,audit:focus,editor,front,keyboard:mode==='keyboard'});
+    if(native)assert.equal(first.grant,mode);
     row.initial=hash(first.jpeg);
     let observation={type:'observation',step:0,jpeg:first.jpeg};
     const start=performance.now(),elapsed=()=>Math.round(performance.now()-start);
@@ -125,12 +138,14 @@ async function run(seed,city,mode,scope='broad'){
             return {type:'not_posted'};
           }
           assert.equal(typeof after.jpeg,'string');
+          if(command.action==='key')(row.keys??=[]).push(command.key);
+          if(command.action==='type')(row.typed??=[]).push(hash(command.text));
           if(input.action!=='WAIT'){
             row.first_ms??=sent;
             if(observation.jpeg!==after.jpeg)row.change_ms??=elapsed();
           }
           row.posts.push(input.action);
-          return {type:'observation',step:row.posts.length,jpeg:after.jpeg};
+          return {type:'observation',step:row.posts.length,jpeg:after.jpeg,documentFocus:after.documentFocus};
         }});
       if(!next||next.type==='ended')break;
       observation=next;
@@ -146,8 +161,8 @@ async function run(seed,city,mode,scope='broad'){
       row.writable=result.writable;
     }
     assert.equal(result.count,row.posts.filter(v=>!['DONE','FAIL'].includes(v)).length);
-    const wanted=String(result.codes[result.keys.indexOf(city)]);
-    assert.match(wanted,/^[1-9][0-9]{4}$/);
+    const wanted=[city,second].filter(Boolean).map(c=>result.codes[result.keys.indexOf(c)]).join('-');
+    assert.match(wanted,/^[1-9][0-9]{4}(-[1-9][0-9]{4})?$/);
     row.expected=hash(wanted);
     row.final=result.final;
     row.size=result.size;

@@ -51,7 +51,8 @@ def allowed(command, writable, stamp, seen_at):
 
 
 class Desktop:
-    def __init__(self, path):
+    def __init__(self, path, *, document_only=False):
+        self.document_only = document_only
         from Xlib import display
         self.grant = path
         grant = json.loads(path.read_text())
@@ -201,6 +202,15 @@ class Desktop:
                     return True
         raise PermissionError("missing window frame")
 
+    def document_focused(self, stamp):
+        if not self.document_only:
+            return False
+        from document_focus import focused_document
+        active, current, _ = self.check()
+        return (stamp == current and self.owns_keyboard(active) and not self.obstructed(active)
+                and focused_document(self.windows[active]) and self.check()[1] == stamp
+                and self.owns_keyboard(active) and not self.obstructed(active))
+
     def input(self, command):
         from Xlib import X, XK
         from Xlib.ext.xtest import fake_input
@@ -257,6 +267,10 @@ class Desktop:
         if "frame" in command and (command["action"] != "click" or
                                    hashlib.sha256(self.capture()[2]).hexdigest() != command["frame"]):
             return False
+        if self.document_only and (command["action"] == "type" or
+                command["action"] == "key" and command["key"] != "alt+tab"):
+            if not self.document_focused(stamp):
+                return False
         if (self.root.query_pointer().mask or any(self.d.query_keymap()) or
                 self.check()[1] != stamp or not allowed(command, active == self.write, stamp, now())):
             return False

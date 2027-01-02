@@ -571,6 +571,7 @@ function reviewedSession(instruction,note,cancel,transport,slices,options){
     clickReview:options?.clickReview,
     checkPointer:options?.checkPointer,
     keyDenial:options?.checkGrant&&options.keyDenial,
+    documentFocus:options?.checkGrant&&options.documentFocus,
     reserveReview:!!denied&&options.reserveReview===true,
     checkFinish:options?.checkFinish,
     outcome,
@@ -620,7 +621,10 @@ function reviewedSession(instruction,note,cancel,transport,slices,options){
       if(ticket)followup=false;
       return ticket;
     },
-    connect:()=>current.connect(),
+    async connect(){
+      if(options?.documentFocus&&(!options.checkGrant||!options.matchView))throw Error('Document input requires a live operator grant');
+      return current.connect(options?.documentFocus?await options.initialContext():undefined);
+    },
     fieldOnly:()=>editing,
     snapshot(jpeg){
       if(ended)throw Error('session closing');
@@ -836,9 +840,17 @@ async function decide({actor,runtime,signal,observation,step,note,guard,writes,s
         }
         const input=await resolveInput(actor,proposal,args,observation.jpeg,signal,authorize);
         actor.check?.(input);
+        // Only this explicitly scoped tool has a fixed destination role.
+        const document=actor.documentFocus&&input.action==='TYPING';
+        if(document&&(!bound||'field' in args||'purpose' in args))throw Error('field_mismatch_refocus');
+        const purpose=document?'content':args.purpose;
         writes?.check(input);
+        if(actor.documentFocus&&proposal.name==='key'){
+          await actor.documentFocus(input,observation.jpeg);
+          authorize();
+        }
         // Bind intent before any cached or fresh focus decision can reject it.
-        if(actor.history&&input.action==='TYPING'&&!actor.history.accepts(args.purpose)){
+        if(actor.history&&input.action==='TYPING'&&!actor.history.accepts(purpose)){
           note('focus.intent_changed',{step:observation.step});
           throw Error('field_mismatch_refocus');
         }
@@ -848,12 +860,22 @@ async function decide({actor,runtime,signal,observation,step,note,guard,writes,s
             note('focus.deferred',{step:observation.step});
             throw Error('focus_unclear_refocus');
           }
-          if(!focus&&writes?.veto(observation.jpeg,args.purpose)){
+          if(!focus&&writes?.veto(observation.jpeg,purpose)){
             note('focus.veto',{step:observation.step});
             throw Error('field_mismatch_refocus');
           }
-          if(!focus)throw Error('review_before_typing');
-          if(!roles.includes(focus)||focus!==args.purpose)throw Error('field_mismatch_refocus');
+          // In native mode the trusted operator rechecks this proposal at
+          // the keyboard boundary too. Do not cache a positive role or fall
+          // through to a visual guess on a missing/negative answer.
+          let current=focus;
+          if(actor.documentFocus){
+            const start=performance.now();
+            current=await actor.documentFocus(input,observation.jpeg)===true?'content':null;
+            signal.throwIfAborted();
+            authorize();
+            note('focus.native',{step:observation.step,matched:current===purpose,ms_read:Math.round(performance.now()-start)});
+          }else if(!current)throw Error('review_before_typing');
+          if(!roles.includes(current)||current!==purpose)throw Error('field_mismatch_refocus');
         }
         // Reopening the same menu against identical pixels can otherwise
         // exhaust the episode. Keep plain keys, waits and scrolls repeatable.
@@ -889,7 +911,7 @@ async function decide({actor,runtime,signal,observation,step,note,guard,writes,s
         const changed=seen&&next.jpeg!==before.stamp;
         if(actor.history&&next.type!=='ended'){
           if(!seen||!next.jpeg)throw Error('Missing observation');
-          actor.history.confirmed(input.action,{step:next.step,changed,purpose:args.purpose});
+          actor.history.confirmed(input.action,{step:next.step,changed,purpose});
         }
         if(changed&&actor.outcome?.needsView)actor.outcome.observed(screenHash(next.jpeg));
         writes?.record(input,changed);
@@ -900,6 +922,7 @@ async function decide({actor,runtime,signal,observation,step,note,guard,writes,s
         const status=seen?(changed?'screen_changed':'screen_unchanged'):'stepped';
         const pending=seen&&bound&&input.action==='TYPING';
         return {action:proposal.name==='pointer'?args.kind:proposal.name,posted:true,
+          ...(seen&&actor.documentFocus?{document_focus:next.documentFocus===true}:{}),
           status:pending?'field_pending':status};
       }});
       const acknowledged=actor.reply(proposal.id,facts);
