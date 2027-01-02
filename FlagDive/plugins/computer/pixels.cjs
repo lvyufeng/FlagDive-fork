@@ -122,6 +122,9 @@ async function runPixels({manifest,cuePCM,wav,observe,signal,note,recover=false,
   const unitMs=x11?.unitMs??1000;
   if(unitMs!==1000&&(!review||manifest!=='isolated'))throw Error('Invalid unit scope');
   const locate=x11?.locator;
+  const keyboard=x11?.keyboard===true;
+  if(keyboard&&(!omni||manifest!=='isolated'||review||locate||unitMs!==1000))
+    throw Error('Document keyboard requires an isolated 1 s Omni session without a locator');
   if(locate&&(!review||manifest!=='isolated'||typeof locate!=='function'))throw Error('Invalid locator scope');
   if(interruption&&(!scoped||recover))throw Error('Invalid interruption profile');
   if(interruption){
@@ -138,13 +141,14 @@ async function runPixels({manifest,cuePCM,wav,observe,signal,note,recover=false,
   const pcm=lead?Buffer.concat([Buffer.alloc(lead*32),recording]):recording;
   if(serialTools)note('speech.timing',{prefix_ms:lead,recording_ms:recording.length/32});
   const lifetime=new AbortController(),active=AbortSignal.any([lifetime.signal,signal]);
-  const group=scoped?'B+':observe?'B':locate?'C+locator':'C';
+  const group=keyboard?'X11-document':scoped?'B+':observe?'B':locate?'C+locator':'C';
   const memory=new ActionMemory(),replay=recover?new RecordedRecovery(pcm):null;
   let shownFrame,checkpoint,lastSpeech=-1,early=0;
   let frame,viewRevision=0,finishedUnits=0,units=0,busy=false,done=false,stop,errors=0,count=0;
   let last=Math.ceil(1+pcm.length/32000);
   const current=()=>frame?.stamp&&performance.now()-frame.captured<500;
   const guard=new WindowGuard();
+  let writer;
   const aligned=()=>current()&&shownFrame?.stamp===frame.stamp&&
     shownFrame.epoch===frame.epoch&&performance.now()-shownFrame.captured<500;
   let spoken='';
@@ -166,7 +170,8 @@ async function runPixels({manifest,cuePCM,wav,observe,signal,note,recover=false,
   // The original deadline still applies unless a replay actually starts.
   // Reserve at most one extra utterance plus post-speech processing time.
   const recoveryLimit=continuation&&recover?Math.min(90,55+Math.ceil(pcm.length/32000)+12):55;
-  const tools=plus?.tools??(linux?linux.tools(!!locate):declarations());
+  const offered=plus?.tools??(linux?linux.tools(!!locate):declarations());
+  const tools=keyboard?offered.filter(t=>t.name!=='click'):offered;
   const runtime=plus?null:createRuntime({plugins:[{id:'computer',tools:()=>tools}],note});
   async function visible(snapshot,id){
     if(!observe)return;
@@ -283,8 +288,12 @@ async function runPixels({manifest,cuePCM,wav,observe,signal,note,recover=false,
               note(audio===cue?'cue.end':'recovery.end',{samples:audio.offset/2});
             }
           },
-          start(){listener?.begin();note('input',{group,model,continuous:true,recover,m4:false,transcript:false,
-            video:linux?'X11':'SCStream',duration_ms:pcm.length/32})},finish(n){
+          start(){
+            if(keyboard)writer=require('./x11-writer.cjs').openWriter(x11.executable,active);
+            listener?.begin();
+            note('input',{group,model,continuous:true,recover,m4:false,transcript:false,
+              video:linux?'X11':'SCStream',duration_ms:pcm.length/32});
+          },finish(n){
           const pending=[...voice.calls.values()].some(pendingResult);
           const idle=units-last,deadline=replay?.started?recoveryLimit:55;
           stop=verification?'verify':done?'finished':plus?.written&&!pending?'readback':count>=12||early>=20?'limit':errors>=3?'rejections':n>=deadline?'deadline':null;
@@ -479,7 +488,8 @@ async function runPixels({manifest,cuePCM,wav,observe,signal,note,recover=false,
               shown_id:shownFrame.id,shown_age_ms:Math.round(performance.now()-shownFrame.captured)});
             visualChange=false;
             submitted=true;
-            const output=await post(manifest,{...command,stamp:prior.stamp,...(linux?{seen:shownFrame.serial}:{})},active,x11?.executable);
+            const request={...command,stamp:prior.stamp,...(linux?{seen:shownFrame.serial}:{})};
+            const output=keyboard?await writer(request):await post(manifest,request,active,x11?.executable);
             active.throwIfAborted();
             const after=performance.now();
             note('input.sent',{id,name});
@@ -509,7 +519,7 @@ async function runPixels({manifest,cuePCM,wav,observe,signal,note,recover=false,
                 receipts?.focused(id);
             }
             if(click&&click.effect!=='window')return linux.clickReceipt(command,click);
-            if(review&&command.key==='ctrl+s')return {action:name,posted:true,window_changed:prior.stamp!==stamp,
+            if((review||keyboard)&&command.key==='ctrl+s')return {action:name,posted:true,window_changed:prior.stamp!==stamp,
               status:'save_sent'};
             if(linux)return linux.receipt(name,prior.stamp!==stamp);
             return feedback(name,prior.stamp!==stamp,elements,undefined,memory.snapshot(stamp),hint);

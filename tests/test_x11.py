@@ -246,10 +246,21 @@ class X11GuardTests(unittest.TestCase):
             self.assertFalse(allowed(dict(action,stamp="win",seen=1),True,"win",100))
         self.assertTrue(allowed(dict(action="key",key="alt+tab",stamp="win",seen=1),False,"win",100))
 
+    def test_persistent_editor_rejects_a_replaced_grant_before_observing(self):
+        from unittest.mock import Mock
+        app = surface["Desktop"].__new__(surface["Desktop"])
+        app.expires = float("inf")
+        app._document_grant = b'initial'
+        app.grant = Mock()
+        app.grant.read_bytes.return_value = b'replacement'
+        with self.assertRaisesRegex(PermissionError, 'replaced grant'):
+            app.check()
+
     def test_untrusted_window_order(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
         app = surface["Desktop"].__new__(surface["Desktop"])
+        app._document_grant = None
         app.expires = float("inf")
         app.grant = Mock()
         app.windows = {1: 10, 2: 20}
@@ -274,11 +285,14 @@ class X11GuardTests(unittest.TestCase):
         from unittest.mock import Mock, patch
         app = surface["Desktop"].__new__(surface["Desktop"])
         app.geometry = SimpleNamespace(width=2, height=2)
+        app.d = Mock()
+        app.d.get_display_name.return_value = ":99"
         app.check = Mock(return_value=(1, "current", []))
         grab = Mock(return_value=((2, 2), bytes(16)))
         pil = SimpleNamespace(Image=SimpleNamespace(core=SimpleNamespace(grabscreen_x11=grab)))
         with patch.dict("sys.modules", {"PIL": pil}), patch("sys.byteorder", "little"):
             self.assertEqual(app.capture()[1:], ("current", bytes(16)))
+            grab.assert_called_once_with(':99')
             grab.return_value = ((1, 4), bytes(16))
             with self.assertRaises(PermissionError):
                 app.capture()

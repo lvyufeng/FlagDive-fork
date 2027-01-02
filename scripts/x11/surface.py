@@ -55,7 +55,9 @@ class Desktop:
         self.document_only = document_only
         from Xlib import display
         self.grant = path
-        grant = json.loads(path.read_text())
+        raw = path.read_bytes()
+        self._document_grant = raw if document_only else None
+        grant = json.loads(raw)
         self.token = grant["token"]
         self.windows = {int(k): v for k, v in grant["windows"].items()}
         self.write = grant.get("write")
@@ -75,6 +77,8 @@ class Desktop:
         # title, application contents, clipboard, control tree or document.
         if time.time() >= self.expires or not self.grant.exists():
             raise PermissionError("expired")
+        if self._document_grant is not None and self.grant.read_bytes() != self._document_grant:
+            raise PermissionError("replaced grant")
         focus = self.root.get_full_property(self.active, 0)
         if not focus or not focus.value:
             raise PermissionError("unfocused")
@@ -111,7 +115,7 @@ class Desktop:
         serial = now()
         # Pillow's native XCB read avoids Python-Xlib's multi-MB reply
         # assembly. This seat uses little-endian 24-bit Xorg (BGRX).
-        size, data = Image.core.grabscreen_x11(":0")
+        size, data = Image.core.grabscreen_x11(self.d.get_display_name())
         if (self.check() != before or size != (g.width, g.height) or
                 sys.byteorder != "little" or len(data) != 4*g.width*g.height):
             raise PermissionError("changed")
@@ -267,8 +271,8 @@ class Desktop:
         if "frame" in command and (command["action"] != "click" or
                                    hashlib.sha256(self.capture()[2]).hexdigest() != command["frame"]):
             return False
-        if self.document_only and (command["action"] == "type" or
-                command["action"] == "key" and command["key"] != "alt+tab"):
+        switch = command["action"] == "key" and command["key"] == "alt+tab"
+        if self.document_only and command["action"] != "click" and not switch:
             if not self.document_focused(stamp):
                 return False
         if (self.root.query_pointer().mask or any(self.d.query_keymap()) or
@@ -302,15 +306,26 @@ class Desktop:
         return True
 
 
-if __name__ == "__main__":
-    if os.geteuid() == 0 or os.environ.get("DISPLAY") != ":0":
-        raise SystemExit("dedicated non-root X11 seat required")
-    desktop = Desktop(Path.home() / "bench" / "grant.json")
-    if sys.argv[1:] == ["--rtc"]:
+def serve(grant, args):
+    keyboard = args == ["--document-input"]
+    desktop = Desktop(grant, document_only=keyboard)
+    if args == ["--rtc"]:
         desktop.stream()
-    elif sys.argv[1:] == ["--snapshot"]:
+    elif args == ["--snapshot"]:
         print(json.dumps(desktop.snapshot(sys.stdin.read(65))))
-    elif sys.argv[1:] == ["--input"]:
+    elif keyboard:
+        desktop.check()
+        print("ready", flush=True)
+        for number, line in enumerate(sys.stdin.buffer, 1):
+            if len(line) > 2048 or number > 32:
+                raise ValueError("input budget")
+            seq, command = json.loads(line)
+            if type(seq) is not int or seq != number:
+                raise ValueError("unexpected serial")
+            result = command.get("action") in ("key", "type") and desktop.input(command)
+            status = "sent" if result is True else "obstructed" if result == "obstructed" else "denied"
+            print(number, status, flush=True)
+    elif args == ["--input"]:
         result = desktop.input(json.loads(sys.stdin.buffer.read(2048)))
         if result == "obstructed":
             print("not-posted:obstructed")
@@ -322,3 +337,9 @@ if __name__ == "__main__":
             print(json.dumps(result))
     else:
         raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    if os.geteuid() == 0 or os.environ.get("DISPLAY") != ":0":
+        raise SystemExit("dedicated non-root X11 seat required")
+    serve(Path.home() / "bench" / "grant.json", sys.argv[1:])
