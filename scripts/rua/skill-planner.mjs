@@ -5,7 +5,7 @@ import {PickTargetError} from './camera.mjs';
 
 const observe={name:'observe',description:'Request a fresh image without moving.',
   parameters:{type:'object',properties:{},required:[],additionalProperties:false}};
-const stop={name:'stop_transfer',description:'Abort if the requested parcel is missing or uncertain. No motion.',
+export const stopTransfer={name:'stop_transfer',description:'Abort if the requested parcel is missing or uncertain. No motion.',
   parameters:{type:'object',properties:{},required:[],additionalProperties:false}};
 const refreshLimit=2;
 
@@ -39,7 +39,7 @@ export function skillPlanner({skills,color,bin:destination,moving,front=false,li
     if(picked)tools[0].parameters.properties.bin.enum=[bin];
     if(picked&&front){
       checkLiftedGrip(frame);
-      return {tools:[...tools,stop],taskPrompt:[
+      return {tools:[...tools,stopTransfer],taskPrompt:[
         'Your task is to deliver the '+color+' parcel to bin '+bin+'. The pick command ended.',
         'Front camera, close up. Look between the two vertical gray fingers. A local color check found a centered '+color+' patch.',
         'The gripper is at height '+Math.round(frame.tip_mm[2])+' mm, gap '+Math.round(frame.opening_mm)+' mm.',
@@ -106,5 +106,9 @@ export function skillPlanner({skills,color,bin:destination,moving,front=false,li
       return refresh(choice,'rejected before motion: '+error.message);
     }
   }
-  return {request,invoke,retryGripView,get needsBelt(){return rejected&&!picked}};
+  function missingTarget(){
+    if(!live||picked)throw Error('Unexpected target check');
+    reserveRefresh();
+  }
+  return {request,invoke,retryGripView,missingTarget,get needsBelt(){return rejected&&!picked}};
 }

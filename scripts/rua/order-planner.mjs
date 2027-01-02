@@ -1,12 +1,13 @@
 // Real-time E4 pilot. The host binds IDs to parcels in arrival order. The
-// model selects a ready order after each verified transfer, never the bin.
+// model selects a ready order after each verified transfer and optionally
+// after a pre-motion localization miss. It never chooses the bin.
 import {TaskState} from '../../FlagDive/solo/task-state.cjs';
 import {model} from '../../FlagDive/solo/realtime.cjs';
 import {createRobot,maxFrameAgeMs} from '../../FlagDive/plugins/robot/index.mjs';
 import {createSkills,bins} from './skills.mjs';
-import {checkGripPoint,checkLiftedGrip,plausibleGap,skillPlanner} from './skill-planner.mjs';
+import {checkGripPoint,checkLiftedGrip,plausibleGap,skillPlanner,stopTransfer} from './skill-planner.mjs';
 import {visualAim} from './tracking.mjs';
-import {PickTargetError} from './camera.mjs';
+import {gripViewLimitX,PickTargetError} from './camera.mjs';
 
 const validBin=bin=>typeof bin==='string'&&Object.hasOwn(bins,bin);
 export function manifest(orders){
@@ -28,13 +29,24 @@ export function spokenRedirect(intent,pending,revision){
   return {id:Number(match[1]),bin:match[2],revision};
 }
 
-function selection(ready,done){
+function selection(ready,done,misses){
   const tool={name:'choose_order',description:'Select one visible pending order by ID.',
     parameters:{type:'object',properties:{id:{type:'integer',enum:ready.map(o=>o.id)}},
       required:['id'],additionalProperties:false}};
-  return {arm:'orders',tools:[tool],taskPrompt:[
-    'Choose the next order to pick. The belt moves right. Prioritize the parcel furthest right on the belt.',
-    'Ignore the bins at the bottom. Only choose a pending order. Call choose_order once.',
+  const instructions=misses.length&&ready.length===1?[
+    'One pending order still has color evidence on the moving belt. Check the fresh image.',
+    'If its parcel is visible on the belt, call choose_order with its ID. Ignore parcels in bins.',
+    'Call stop_transfer if the parcel is missing or uncertain.'
+  ]:misses.length?[
+    'Choose the rightmost visible pending parcel on the belt. It will exit first.',
+    'The belt moves right by about a quarter image width during one delivery.',
+    'Pick localization failed before motion for these order IDs in sequence: '+misses.join(', ')+'.',
+    'Use this new image. Retry the same order if it is still visible and furthest right. Otherwise choose another visible order.',
+    'Ignore the bins at the bottom. Call choose_order once. If no pending parcel is clear, call stop_transfer instead.'
+  ]:['Choose the next order to pick. The belt moves right. Prioritize the parcel furthest right on the belt.',
+    'Ignore the bins at the bottom. Only choose a pending order. Call choose_order once.'];
+  return {arm:'orders',tools:misses.length?[tool,stopTransfer]:[tool],taskPrompt:[
+    ...instructions,
     'Pending orders: '+ready.map(o=>o.id+' = '+o.color).join(', ')+'.',
     'Already delivered: '+(done.map(o=>o.id).join(', ')||'none')+'.'
   ].join('\n')};
@@ -59,12 +71,15 @@ async function inspect({capture,clock,gripView,color,now},previous){
 }
 
 export async function runOrders({orders,driver,tick,clock,camera,center,gripView,propose,
-  verify,onLift,signal,row}){
+  verify,onLift,signal,row,replan=false,visible}){
   if(typeof verify!=='function')throw Error('Missing placement verifier');
   const pending=manifest(orders);
   const task=new TaskState({plan:pending.map(()=>({kind:'fulfill_order'}))});
   const now=driver.now;
   const skills=createSkills({moving:true,now,tick});
+  // A deferred order keeps its own observation budget across turns.
+  const policies=new Map(pending.map(({id,color,bin})=>[id,
+    skillPlanner({skills,color,bin,moving:true,front:true,live:true})]));
   const done=[],turns=row.turns=[];
   let revision=0,serial=0,active,pose;
   const guard=()=>{signal?.throwIfAborted()};
@@ -78,43 +93,114 @@ export async function runOrders({orders,driver,tick,clock,camera,center,gripView
     if(!request.tools.some(t=>t.name===result?.name))throw Error('Unexpected proposal');
     return result;
   }
-  async function execute(_step,{capture,dispatch}){
+  async function execute(_step,{capture:read,dispatch}){
     const turn={revision,choices:[],tracks:[]};
     turns.push(turn);
-    const send=(x,y,z)=>dispatch({id:id(),name:'robot_move',args:{x,y,z},frame:capture().frame});
-    if(done.length){
-      const [x,y]=capture().tip_mm.map(Math.round);
-      await send(x,y,240);
-      await send(-150,20,300);
+    let latest;
+    function capture(){
+      latest=read();
+      return latest;
+    }
+    function decisionFrame(){
+      const previous=latest;
+      const frame=capture();
+      if(frame.closed)throw Error('Unexpected gripper state');
+      if(previous&&!(frame.frame>previous.frame&&frame.captured_ms>previous.captured_ms))
+        throw Error('Missing fresh replanning frame');
+      return frame;
+    }
+    async function checkBelt(jpeg,color,track){
+      if(!visible)return true;
+      guard();
+      const present=await visible(jpeg,color);
+      guard();
+      if(typeof present!=='boolean')throw Error('Invalid belt visibility');
+      if(!present&&track)track.insufficientColor=true;
+      return present;
     }
     // The fixture withholds the third parcel until both initial ones clear.
     // Present by ID, independent of physical arrival order.
     const ready=pending.filter(o=>o.item<2||done.length>=2).sort((a,b)=>a.id-b.id);
     turn.eligible=ready.map(o=>o.id);
-    const selected=await clock.during(async()=>decide({...selection(ready,done),jpeg:await camera()}));
-    active=ready.find(o=>o.id===selected.args?.id);
-    if(!active||Object.keys(selected.args).length!==1)throw Error('Order unavailable');
-    const {color}=active;
-    turn.id=active.id;
-    const policy=skillPlanner({skills,color,bin:active.bin,moving:true,front:true,live:true});
+    const send=(x,y,z)=>dispatch({id:id(),name:'robot_move',args:{x,y,z},frame:capture().frame});
+    if(done.length){
+      // Before returning to the belt, confirm the other initial color is
+      // still visible. Never use this distant view to authorize a pick.
+      if(visible&&ready.length===1&&ready[0].item<2){
+        const remaining=ready[0];
+        const present=await clock.during(async()=>{
+          const frame=decisionFrame();
+          turn.recheck={orderId:remaining.id,frame:frame.frame,ms:frame.captured_ms};
+          return checkBelt(await camera(),remaining.color,turn.recheck);
+        });
+        if(!present)throw Error('Remaining target not visible');
+      }
+      const [x,y]=capture().tip_mm.map(Math.round);
+      await send(x,y,240);
+      await send(-150,20,300);
+    }
+    const misses=[];
+    if(replan)turn.selections=[];
+    async function choose(){
+      const offered=[];
+      const selected=await clock.during(async()=>{
+        const frame=replan?decisionFrame():null;
+        const jpeg=await camera();
+        // A miss only reopens selection. Recheck every eligible color on
+        // this image, including the one that was previously occluded.
+        for(const order of ready){
+          if(!misses.length||await checkBelt(jpeg,order.color))offered.push(order);
+        }
+        const entry={offered:offered.map(o=>o.id)};
+        if(frame)turn.selections.push(Object.assign(entry,{frame:frame.frame,ms:frame.captured_ms}));
+        if(!offered.length)throw Error('No visible pending target');
+        const choice=await decide({...selection(offered,done,misses),jpeg});
+        Object.assign(entry,{name:choice.name,id:choice.args?.id});
+        return choice;
+      });
+      if(selected.name==='stop_transfer')throw Error('Replanning stopped');
+      const next=offered.find(o=>o.id===selected.args?.id);
+      if(!next||Object.keys(selected.args).length!==1)throw Error('Order unavailable');
+      active=next;
+      turn.id=active.id;
+    }
+    await choose();
     const common={capture,dispatch,model,deadline:guard};
+    async function reconsider(orderId){
+      if(!replan||ready.length<2)return;
+      misses.push(orderId);
+      await choose();
+    }
     // The model chooses the pick. Only the tracker can issue a staging
     // move, and only after reacquiring the target on another RGB frame.
     for(;;){
-      const track={};
+      const {id:orderId,color}=active;
+      const policy=policies.get(orderId);
+      const track={orderId};
       turn.tracks.push(track);
       const initial=await clock.during(async()=>{
-        const frame=capture(),jpeg=await camera();
+        const frame=replan||visible?decisionFrame():capture();
+        track.frame=frame.frame;
+        track.ms=frame.captured_ms;
+        const jpeg=await camera();
+        if(!await checkBelt(jpeg,color,track))return null;
         const choice=await decide({...policy.request(frame,turn.choices),arm:'planner',jpeg});
         turn.choices.push(choice);
         return {frame,jpeg,choice};
       });
+      if(!initial){
+        policy.missingTarget();
+        await reconsider(orderId);
+        continue;
+      }
       const {frame,jpeg,choice}=initial;
       const receipt=await policy.invoke({...common,step:{kind:'pick'},frame,jpeg,choice,id:id(),
-        track:point=>visualAim({clock,color,row:track,camera,reacquire:true,
+        track:point=>visualAim({clock,color,row:track,camera,reacquire:true,gripLimitX:gripViewLimitX,
           initial:{frame,jpeg,prediction:{point,frames:choice.frames}},
           async predict({jpeg}){
-            const fresh=await decide({...policy.request(frame,turn.choices),arm:'planner',jpeg});
+            if(!await checkBelt(jpeg,color,track))throw new PickTargetError('Insufficient target color on belt');
+            // visualAim has already captured the replacement arm frame.
+            const fresh=await decide({...policy.request(latest,turn.choices),arm:'planner',jpeg});
             track.replacement=fresh.args;
             return {point:fresh.args,frames:fresh.frames};
           },
@@ -126,8 +212,13 @@ export async function runOrders({orders,driver,tick,clock,camera,center,gripView
               return center(image,anchor,true,color);
             }
           }})});
-      if(receipt)break;
+      if(receipt!==null)break;
+      // Only a bounded, pre-dispatch rejection can return null. Never
+      // catch errors from a move, a grip check or an unknown receipt here.
+      await reconsider(orderId);
     }
+    const {color}=active;
+    const policy=policies.get(active.id);
     checkLiftedGrip(capture());
     // Trusted input at the post-lift boundary, before requesting a place.
     // Revision changes cannot retarget a previously confirmed order.

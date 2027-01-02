@@ -63,7 +63,7 @@ class Realtime {
    const allowed=scope==='arm-native'?['robot_move','robot_grip']:
      scope==='arm-skill'?['pick','place']:
      scope==='arm-planner'?['pick','place','observe','stop_transfer']:
-     scope==='arm-orders'?['choose_order']:
+     scope==='arm-orders'?(Array.isArray(tools)&&tools.some(t=>t.name==='choose_order')?['choose_order','stop_transfer']:[]):
      scope==='arm-gui'?['drag_to','key_hold','press_space']:
      order?['select_order']:voiceControl?['robot_instruction']:robot?['robot_point']:overlap?['switch_app','calculator_keys','save_text','save_table']:scope==='desktop'?actions:scope==='presentation'?presentation:
      scope==='scoped-presentation'?['focus','open_text','type',...presentation]:

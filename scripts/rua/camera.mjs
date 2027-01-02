@@ -3,6 +3,8 @@ import {spawn,execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const camera={width:1024,height:512,centerY:-50,spanY:640};
+// Horizontal tip limit in mm for the centered 192 px crop in camera.py.
+export const gripViewLimitX=(camera.width/2-96)*camera.spanY/camera.height;
 function run(python,file,args,input){
   const script=fileURLToPath(new URL(file,import.meta.url));
   return new Promise((resolve,reject)=>{
@@ -31,6 +33,12 @@ export async function beltView(python,jpeg){
 export class PickTargetError extends Error {}
 export class ParcelColorError extends Error {
   constructor(){super('Parcel color mismatch')}
+}
+
+export async function beltVisible(python,jpeg,color){
+  const result=JSON.parse(await run(python,'./center.py',['--visible',color],Buffer.from(jpeg,'base64')));
+  if(typeof result!=='boolean')throw Error('Invalid belt visibility');
+  return result;
 }
 
 export async function center(python,jpeg,{x,y},wide=false,color){
@@ -81,7 +89,7 @@ export async function openCamera(python,scene){
   // Exclude one-time process startup and scene compilation from trial time.
   await request({...scene,camera});
   return {
-    capture:qpos=>request({qpos:Array.from(qpos)}),
+    capture:(qpos,{occluded=false}={})=>request({qpos:Array.from(qpos),occluded}),
     gripView:(qpos,tip_mm)=>request({qpos:Array.from(qpos),tip_mm}),
     close(){closed=true;child.stdin.end()}
   };

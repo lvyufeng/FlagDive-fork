@@ -15,7 +15,8 @@ test('the passive clock advances in whole ticks and refuses large scheduling gap
   assert.equal(clock.elapsed(),130);
 });
 
-async function trial({latencies=[1000,100,100],points=[500,523,538],pauseAt,rate,reacquire,predictionMs=0}={}){
+async function trial({latencies=[1000,100,100],points=[500,523,538],pauseAt,rate,reacquire,predictionMs=0,
+  gripLimitX}={}){
   const {visualAim}=await import('../scripts/rua/tracking.mjs');
   const {createRobot}=await import('../FlagDive/plugins/robot/index.mjs');
   const task=new TaskState({plan:[{kind:'transfer'}]});
@@ -27,7 +28,7 @@ async function trial({latencies=[1000,100,100],points=[500,523,538],pauseAt,rate
     async apply(name,args){writes.push(args);time+=500}
   };
   const robot=createRobot({driver});
-  const aim=visualAim({rate,color:'red',row,reacquire,
+  const aim=visualAim({rate,color:'red',row,reacquire,gripLimitX,
     clock:{async during(fn){
       const value=await fn();
       if(pauseAt===index)task.pause();
@@ -123,6 +124,18 @@ test('a stale refresh never authorizes motion even after a successful model call
     const {promise,writes}=await trial({latencies});
     await assert.rejects(promise,/Stale robot frame/);
     assert.equal(writes.length,allowed);
+  }
+});
+
+test('a required front crop limits the intercept before staging and again before descent',async()=>{
+  const {gripViewLimitX:gripLimitX}=await import('../scripts/rua/camera.mjs');
+  const edge=await trial({gripLimitX,points:[827,850,864]});
+  await edge.promise;
+  assert.equal(edge.writes[1].x,520);
+  for(const [points,allowed] of [[[843,866],0],[[827,850,865],1]]){
+    const f=await trial({gripLimitX,points});
+    await assert.rejects(f.promise,/Intercept outside grip view/);
+    assert.equal(f.writes.length,allowed);
   }
 });
 

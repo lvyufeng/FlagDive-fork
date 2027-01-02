@@ -10,6 +10,16 @@ class ColorMismatch(ValueError):
     """An isolated candidate failed the requested hue check."""
 
 
+def belt_visible(image, color):
+    """Negative evidence only. No coordinates or parcel identity."""
+    if image.size != (1024, 512) or image.mode != "RGB":
+        raise ValueError("Unexpected E4 camera frame")
+    rgb = np.asarray(image.crop((0, 192, 1024, 320)), dtype=np.int16)
+    channel = {"red": 0, "blue": 2}[color]
+    others = np.maximum(rgb[:, :, 1], rgb[:, :, 2 - channel])
+    return bool(np.count_nonzero(rgb[:, :, channel] - others > 45) >= 400)
+
+
 def center(image, x, y, radius=96, color=None):
     # First require one complete local region, independent of the requested hue.
     width, height = image.size
@@ -33,6 +43,9 @@ def center(image, x, y, radius=96, color=None):
 
 if __name__ == "__main__":
     with Image.open(sys.stdin.buffer) as rgb:
+        if sys.argv[1] == "--visible":
+            print(json.dumps(belt_visible(rgb, sys.argv[2])))
+            sys.exit(0)
         try:
             result = center(rgb, *map(int, sys.argv[1:4]), color=sys.argv[4] if len(sys.argv) == 5 else None)
         except ColorMismatch:

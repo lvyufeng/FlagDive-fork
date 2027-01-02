@@ -1,0 +1,9 @@
+mode,seed,miss_first,delay_ms,redirect,first_turn_pick_ids,confirmed_id_bin,release_count,model_sessions,elapsed_ms,status,error
+baseline,17,1,0,,1|1,1:A|2:A|3:C,3,10,31570,complete,
+replan,17,1,0,,1|1|1,1:A|2:A|3:C,3,13,34870,complete,
+replan,53,1,0,1:B,1|1,1:B|2:A|3:C,3,11,31860,complete,
+baseline,53,1,0,1:B,1|1,1:B|2:A|3:C,3,10,31010,complete,
+baseline,67,1,0,42:C,42|42,42:C|7:A,2,7,20650,complete,
+replan,67,1,0,42:C,42|42,42:C|7:A,2,8,21530,complete,
+withheld,17,1,0,,1|1|1,,1,7,13260,paused,Effect not verified
+delay,53,0,2600,3:B,1,1:A|2:A|3:B,3,10,34000,complete,

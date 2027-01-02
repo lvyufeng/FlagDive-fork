@@ -4,8 +4,8 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from scripts.rua.camera import grip_crop
-from scripts.rua.center import ColorMismatch, center
+from scripts.rua.camera import grip_crop, occlude_belt
+from scripts.rua.center import ColorMismatch, belt_visible, center
 
 
 class GripCropTest(unittest.TestCase):
@@ -29,6 +29,29 @@ class CenterTest(unittest.TestCase):
         self.rgb = np.full((512, 1024, 3), 110, dtype=np.uint8)
         self.rgb[236:276, 236:276] = [32, 82, 156]
         self.rgb[236:276, 748:788] = [156, 82, 32]
+
+    def test_fixed_screen_hides_one_color_from_both_checks(self):
+        image = Image.fromarray(self.rgb)
+        self.assertTrue(belt_visible(image, "red"))
+        occlude_belt(image)
+        self.assertFalse(belt_visible(image, "red"))
+        self.assertTrue(belt_visible(image, "blue"))
+        self.assertIsNone(center(image, 750, 500, color="red"))
+        self.assertEqual(center(image, 250, 500, color="blue"), {"x": 250, "y": 500})
+        with self.assertRaises(ColorMismatch):
+            center(image, 250, 500, color="red")
+
+    def test_visibility_excludes_bins_and_rejects_weak_or_sparse_color(self):
+        image = Image.new("RGB", (1024, 512), "gray")
+        image.paste((255, 0, 0), (100, 400, 180, 480))
+        image.paste((10, 40, 255), (236, 236, 276, 276))
+        image.paste((145, 100, 100), (400, 200, 450, 250))
+        image.paste((255, 0, 0), (600, 200, 620, 219))
+        self.assertFalse(belt_visible(image, "red"))
+        image.paste((255, 0, 0), (600, 219, 620, 220))
+        self.assertTrue(belt_visible(image, "red"))
+        with self.assertRaises(ValueError):
+            belt_visible(image.crop((0, 0, 192, 192)), "red")
 
     def test_follows_local_point_regardless_of_hue(self):
         image = Image.fromarray(self.rgb)

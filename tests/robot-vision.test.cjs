@@ -103,6 +103,22 @@ test('a deposit session requires its own place proposal and cannot issue another
   assert.deepEqual(accepted.wire[0].session.tools.map(t=>t.name),['place']);
 });
 
+test('replanning allows abstention alongside order selection without enabling movement',async()=>{
+  const {proposeAction}=await import('../scripts/rua/point.mjs');
+  const {stopTransfer}=await import('../scripts/rua/skill-planner.mjs');
+  const choose={name:'choose_order',parameters:{type:'object',required:['id'],
+    properties:{id:{type:'integer',enum:[7,42]}},additionalProperties:false}};
+  const request={jpeg:input.jpeg,arm:'orders',tools:[choose,stopTransfer],taskPrompt:'Choose again.'};
+  const mock=service({unitMs:200,name:'stop_transfer',proposals:[{}]});
+  const result=await proposeAction(request,mock.transport);
+  assert.equal(result.name,'stop_transfer');
+  assert.deepEqual(mock.wire[0].session.tools.map(t=>t.name),['choose_order','stop_transfer']);
+  for(const name of ['pick','place','robot_move','robot_grip']){
+    assert.throws(()=>new Realtime({scope:'arm-orders',transport(){},taskPrompt:'Choose again.',
+      omni:true,quiet:true,tools:[choose,stopTransfer,{name}]}),/invalid policy/);
+  }
+});
+
 test('order selection is isolated from camera, speech and write tools',async()=>{
   const {selectOrder}=await import('../scripts/rua/point.mjs');
   const order={id:'R42',red:'A',blue:'B'};
