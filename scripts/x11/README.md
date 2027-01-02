@@ -158,3 +158,41 @@ Install the current `surface.py` on the disposable seat before starting. After a
 Five outstanding frame confirmations suspend input and invalidate old proposals. The sender keeps its 10 Hz clock with at most nine outstanding slots. Delayed confirmations are marked retired until a recent unmasked frame arrives with at most one other slot pending. The normal frame age, guest freshness and local skew checks for input still apply. Inspect `rtc.backpressure`, `rtc.caught_up` and the frame's `retired` flag separately from decoded FPS.
 
 The save response reports only that the shortcut was sent. The independent judge still checks the final file. After the service consumes a model-requested verification, one additional empty `finish` with a new ID during drain can be logged as `finish.retired`. It never reaches Pi or receives a synthetic acknowledgment. A late mutation, repeated ID, nonempty arguments or another call still fails closed.
+
+## Optional document keyboard on the live link
+
+The isolated X11 runner also supports an opt-in native focus check for an
+editor with a single writable document. Install `python3-gi`,
+`gir1.2-atspi-2.0`, `at-spi2-core` and the GTK accessibility bridge in
+the guest. Start the applications and the writer on the same private
+session bus. Update the guest copies of `surface.py` and
+`document_focus.py` together. Keep the default profile as a separate
+control. Select this profile only on a dedicated editor seat.
+
+```sh
+FLAGDIVE_X11_PROFILE=omni FLAGDIVE_X11_KEYBOARD=1 \
+  scripts/x11/run.sh copy /private/path/copy.wav /private/path/fresh-keyboard-run
+```
+
+This profile advertises switch, literal typing, restricted editing keys
+and finish. It disables pointer actions, other decision models and
+grounding. It uses 10 Hz video, the 1000 ms Omni unit, Pi and one writer
+process for the lifetime of the input grant. The model still has to
+issue each action. A fresh check before XTest requires the granted editor
+to own keyboard focus, a single visible, enabled, editable multiline text
+receiver in its active frame, and a valid window stamp. A window switch
+can originate in the read-only window. No control names, text values or
+application labels are requested. An unavailable accessibility service
+does not grant write access.
+
+After opening `--document-input isolated`, the operator replies `ready`.
+The controller sends one JSON line with an incrementing serial and a
+command. Each response has that serial and one of `sent`, `denied` or
+`obstructed`. Disconnects, invalid receipts and timeouts end the writer.
+There is no automatic resubmission. The separate file judge still runs
+after revocation. The keyboard authorization check cannot prove the
+requested file contents or make a multi-key XTest operation atomic.
+The display must stay dedicated to the test.
+
+For the separate stepwise screenshots and text instructions see
+[document control](../../benchmarks/document-control.md).

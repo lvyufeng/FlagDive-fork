@@ -71,3 +71,41 @@ class FocusChecks(unittest.TestCase):
         self.frame.children = (self.edit,) * 321
         with self.assertRaises(ValueError):
             self.accepted()
+
+
+class DocumentEvidence(unittest.TestCase):
+    def test_matched_inputs_and_independent_file_scores(self):
+        from collections import defaultdict
+        import csv
+        import hashlib
+        import random
+        root = Path(__file__).resolve().parents[1]
+        cities = runpy.run_path(str(root / 'scripts/x11/fixture.py'))['CITIES']
+        digest = lambda s: hashlib.sha256(s.encode()).hexdigest()
+        pairs = defaultdict(list)
+        with (root / 'benchmarks/document-control.csv').open(encoding='utf8') as f:
+            for row in csv.DictReader(f):
+                pairs[row['pair']].append(row)
+                rng = random.Random(row['seed'])
+                labels = rng.sample(cities, len(cities))
+                codes = rng.sample(range(10000, 100000), len(cities))
+                requested = [row['city'], row['second']]
+                value = '-'.join(str(codes[labels.index(k)]) for k in requested if k)
+                self.assertEqual(row['expected'], digest(value))
+                self.assertEqual(int(row['exact']), row['final'] in [digest(value), digest(value+'\n')])
+                steps = row['posts'].split()
+                self.assertLessEqual(len(steps), 8)
+                self.assertEqual(len(row['active']), 1 + len([s for s in steps if s not in ('DONE','FAIL')]))
+                self.assertEqual(len(row['typed_match']), steps.count('TYPING'))
+                if row['arm'] == 'keyboard':
+                    self.assertNotIn('CLICK', steps)
+                if row['arm'] != 'scoped':
+                    self.assertGreaterEqual(row['role'].count('1'), steps.count('TYPING'))
+                    for i, action in enumerate(steps):
+                        if action in ('TYPING', 'ctrl+s', 'ctrl+a', 'ctrl+z', 'backspace'):
+                            self.assertEqual(row['active'][i], '1')
+        self.assertEqual(len(pairs), 20)
+        for trials in pairs.values():
+            self.assertCountEqual([r['arm'] for r in trials], ['scoped', 'native', 'keyboard'])
+            for key in ('seed', 'editor', 'front', 'city', 'second', 'initial', 'expected'):
+                self.assertEqual(len({r[key] for r in trials}), 1, key)
