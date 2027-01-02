@@ -2,8 +2,11 @@
 const {test,before}=require('node:test');
 const assert=require('node:assert/strict');
 
-let manifest,runOrders,spokenRedirect;
-before(async()=>({manifest,runOrders,spokenRedirect}=await import('../scripts/rua/order-planner.mjs')));
+let manifest,runOrders,spokenRedirect,PickTargetError;
+before(async()=>{
+  ({manifest,runOrders,spokenRedirect}=await import('../scripts/rua/order-planner.mjs'));
+  ({PickTargetError}=await import('../scripts/rua/camera.mjs'));
+});
 const orders=[
   {id:42,color:'red',bin:'A'},
   {id:7,color:'blue',bin:'A'},
@@ -18,7 +21,7 @@ test('speech authorizes only a valid bin for a still pending order',()=>{
 });
 
 function trial(options={}){
-  const {sequence=[7,42,19],onLift,delay=0,fault}=options;
+  const {sequence=[7,42,19],onLift,delay=0,fault,replan=false,misses=[]}=options;
   const state={tip:[0,20,240],closed:false,opening:110};
   const abort=new AbortController();
   const commands=[],requests=[],row={},observations=[],verified=[];
@@ -43,10 +46,20 @@ function trial(options={}){
     reading=true;
     try{return await fn()}finally{reading=false}
   }};
-  const run=()=>runOrders({orders,driver,clock,row,onLift,signal:abort.signal,
+  const run=()=>runOrders({orders,driver,clock,row,onLift,replan,signal:abort.signal,
+    visible:options.visible&&((jpeg,color)=>{
+      assert(reading);
+      time+=60;
+      return options.visible(jpeg,color);
+    }),
     tick:async()=>{time+=10},
     camera:async()=>{assert(reading);return 'camera-'+time},
-    center:options.center??(async(_,point)=>{assert(reading);time+=40;return point}),
+    center:options.center??(async(_,point,wide,color)=>{
+      assert(reading);
+      if(fault!=='frozen')time+=40;
+      if(misses.includes(picks))throw new PickTargetError('Missing '+color);
+      return point;
+    }),
     async gripView(frame,color){
       assert(reading);
       observations.push({frame,color});
@@ -56,8 +69,13 @@ function trial(options={}){
     async propose(request){
       assert(reading);
       requests.push(request);
-      time+=900;
-      if(request.arm==='orders')return {name:'choose_order',args:{id:sequence[selections++]}};
+      if(fault!=='frozen'||request.arm==='orders')time+=900;
+      if(request.arm==='orders'){
+        const id=sequence[selections++];
+        if(fault==='abort-replan'&&selections===2)abort.abort();
+        if(id==='stop')return {name:'stop_transfer',args:{}};
+        return {name:'choose_order',args:{id}};
+      }
       if(request.tools[0].name==='pick'){
         if(!picks++)time+=delay;
         return {name:'pick',args:{x:500,y:500}};
@@ -111,6 +129,203 @@ test('model chooses non-FIFO orders, a delayed pick relocalizes, and a future re
   assert.doesNotMatch(JSON.stringify(f.requests),/settled|game\.held|privileged/);
 });
 
+test('fresh selection can defer a miss and still honor a redirect to the deferred ID',async()=>{
+  const f=trial({replan:true,misses:[1],sequence:[7,42,7,19],
+    onLift:({id,revision})=>id===42?{id:7,bin:'B',revision}:null});
+  const done=await f.run();
+  assert.deepEqual(done.map(o=>[o.id,o.bin]),[[42,'A'],[7,'B'],[19,'C']]);
+  const [first,second]=f.row.turns;
+  assert.deepEqual(first.selections.map(s=>s.id),[7,42]);
+  assert.deepEqual(first.tracks.map(t=>t.orderId),[7,42]);
+  assert.deepEqual(first.choices[0].motion,[]);
+  assert.deepEqual(second.eligible,[7]);
+  assert.equal(second.revision,1);
+  assert.equal(f.releases(),3);
+  const frames=[first.selections[0],first.tracks[0],first.selections[1],first.tracks[1]];
+  for(let i=1;i<frames.length;i++){
+    assert.ok(frames[i].frame>frames[i-1].frame);
+    assert.ok(frames[i].ms>frames[i-1].ms);
+  }
+  const retry=f.requests[2];
+  assert.deepEqual(retry.tools.map(t=>t.name),['choose_order','stop_transfer']);
+  assert.deepEqual(retry.tools[0].parameters.properties.id.enum,[7,42]);
+  assert.match(retry.taskPrompt,/in sequence: 7\./);
+  assert.doesNotMatch(retry.taskPrompt,/Missing blue|settled|held|19/);
+  assert.equal(new Set(f.requests.slice(0,4).map(r=>r.jpeg)).size,4);
+  assert.match(f.requests[3].taskPrompt,/red parcel/);
+  assert.equal(f.requests.length,11);
+});
+
+test('a hidden target yields to another order before pick and requires a new image on return',async()=>{
+  const seen=[];
+  const f=trial({replan:true,sequence:[7,42,7,19],visible:(jpeg,color)=>{
+    seen.push([jpeg,color]);
+    return seen.length>2;
+  }});
+  assert.deepEqual((await f.run()).map(o=>o.id),[42,7,19]);
+  assert.deepEqual(seen.map(s=>s[1]),['blue','blue','red','red','blue','blue','red']);
+  assert.equal(f.row.turns[0].tracks[0].insufficientColor,true);
+  assert.equal(f.row.turns[0].choices.length,2);
+  assert.equal(f.requests[1].arm,'orders');
+  assert.deepEqual(f.requests[1].tools[0].parameters.properties.id.enum,[42]);
+  assert.equal(f.requests[1].jpeg,seen[1][0]);
+  assert.equal(f.requests[1].jpeg,seen[2][0]);
+  assert.equal(f.requests[2].jpeg,seen[3][0]);
+  assert.notEqual(seen[2][0],seen[3][0]);
+  assert.notEqual(seen[4][0],seen[5][0]);
+  assert.doesNotMatch(JSON.stringify(f.requests),/occlusion|removal|insufficientColor|maskedFrames/);
+});
+
+test('a missing parcel preserves verified work and blocks even the return to the belt',async()=>{
+  const f=trial({replan:true,sequence:[7,42,7],visible:(_,color)=>color!=='blue'});
+  await assert.rejects(f.run(),/Remaining target not visible/);
+  assert.deepEqual(f.row.verified.map(o=>o.id),[42]);
+  assert.equal(f.row.status,'paused');
+  assert.equal(f.row.turns[1].recheck.orderId,7);
+  assert.equal(f.releases(),1);
+  assert.deepEqual(f.commands.at(-1),{name:'robot_grip',args:{closed:false}});
+  assert.equal(f.requests.length,4);
+});
+
+test('visibility vetoes share the localization budget and malformed results stop immediately',async()=>{
+  const empty=trial({visible:()=>false});
+  await assert.rejects(empty.run(),/Observation budget exhausted/);
+  assert.equal(empty.row.turns[0].tracks.length,3);
+  assert.equal(empty.requests.length,1);
+  assert.deepEqual(empty.commands,[]);
+  let checks=0;
+  const mixed=trial({visible:()=>++checks===2,misses:[1]});
+  await assert.rejects(mixed.run(),/Observation budget exhausted/);
+  assert.equal(checks,3);
+  assert.deepEqual(mixed.commands,[]);
+  const malformed=trial({replan:true,visible:()=>null});
+  await assert.rejects(malformed.run(),/Invalid belt visibility/);
+  assert.equal(malformed.requests.length,1);
+  assert.deepEqual(malformed.commands,[]);
+});
+
+test('a filtered ID, model refusal or an empty belt cannot authorize any pick',async()=>{
+  for(const [id,reason] of [[7,/Order unavailable/],['stop',/Replanning stopped/]]){
+    const f=trial({replan:true,sequence:[7,id],visible:(_,color)=>color==='red'});
+    await assert.rejects(f.run(),reason);
+    assert.deepEqual(f.row.turns[0].selections[1].offered,[42]);
+    assert.equal(f.requests.length,2);
+    assert.deepEqual(f.commands,[]);
+  }
+  const f=trial({replan:true,visible:()=>false});
+  await assert.rejects(f.run(),/No visible pending target/);
+  assert.deepEqual(f.row.turns[0].selections[1].offered,[]);
+  assert.equal(f.requests.length,1);
+  assert.deepEqual(f.commands,[]);
+});
+
+test('a target disappearing during delayed inference blocks replacement and motion',async()=>{
+  const checks=[];
+  const f=trial({replan:true,delay:2600,visible:(jpeg,color)=>{
+    checks.push([jpeg,color]);
+    return checks.length===1;
+  }});
+  await assert.rejects(f.run(),/No visible pending target/);
+  const track=f.row.turns[0].tracks[0];
+  assert.ok(track.expired.age>3000);
+  assert.equal(track.insufficientColor,true);
+  assert.equal(track.replacement,undefined);
+  assert.notEqual(checks[0][0],checks[1][0]);
+  assert.deepEqual(checks.map(c=>c[1]),['blue','blue','blue','red']);
+  assert.equal(f.requests.length,2);
+  assert.deepEqual(f.commands,[]);
+});
+
+test('the E4 fault starts once, masks for five seconds or removes only arrival zero',async()=>{
+  const {visibilityTrial}=await import('../scripts/rua/visibility.mjs');
+  const game={cfg:{n:3},spawned:2,t:17,closed:false,held:null,classify:()=>'belt',
+    parts:[{q:2,v:1}],data:{qpos:new Float64Array(16).fill(1),qvel:new Float64Array(14).fill(2)}};
+  const row={};
+  const screen=visibilityTrial(game,'occlusion',row);
+  assert.equal(game.cfg.n,2);
+  assert.equal(screen.occluded(),false);
+  screen.afterSelection();
+  game.t=21.99;
+  screen.afterSelection();
+  assert.equal(screen.occluded(),true);
+  game.t=22;
+  assert.equal(screen.occluded(),false);
+  assert.equal(row.fault.maskedFrames,1);
+  const removal=visibilityTrial(game,'removal',{});
+  removal.afterSelection();
+  assert.equal(removal.occluded(),false);
+  assert.deepEqual([...game.data.qpos.slice(0,6)],[1,1,1.5,0,-.70,1]);
+  assert.deepEqual([...game.data.qvel.slice(0,8)],[2,0,0,0,0,0,0,2]);
+  game.closed=true;
+  assert.throws(()=>visibilityTrial(game,'removal',{}).afterSelection(),/Invalid intervention/);
+});
+
+test('reselection can keep the original order, while the baseline retries it directly',async()=>{
+  for(const replan of [false,true]){
+    const f=trial({replan,misses:[1],sequence:replan?[7,7,42,19]:[7,42,19]});
+    const done=await f.run();
+    assert.deepEqual(done.map(o=>o.id),[7,42,19]);
+    assert.equal(f.requests.filter(r=>r.arm==='orders').length,replan?4:3);
+    assert.equal(f.releases(),3);
+  }
+});
+
+test('switching orders cannot replenish the observation budget, even across a verified turn',async()=>{
+  const f=trial({replan:true,misses:[1,2,4],sequence:[7,7,42,7]});
+  await assert.rejects(f.run(),/Observation budget exhausted/);
+  assert.deepEqual(f.row.verified.map(o=>o.id),[42]);
+  assert.equal(f.releases(),1);
+  assert.equal(f.row.turns[1].selections.length,1);
+  assert.deepEqual(f.row.turns[1].choices[0].motion,[]);
+  const alternating=trial({replan:true,misses:[1,2,3,4,5],sequence:[7,42,7,42,7]});
+  await assert.rejects(alternating.run(),/Observation budget exhausted/);
+  assert.equal(alternating.requests.length,10);
+  assert.deepEqual(alternating.commands,[]);
+});
+
+test('reselection follows a failed replacement fix and never replays an uncertain release',async()=>{
+  for(const fault of ['lost','unknown']){
+    const f=trial({replan:true,delay:2600,misses:[2],sequence:[7,42,7,19],fault});
+    await assert.rejects(f.run(),/Lost release receipt|Effect not verified/);
+    const first=f.row.turns[0];
+    assert.ok(first.tracks[0].expired.age>3000);
+    assert.deepEqual(first.tracks[0].replacement,{x:500,y:500});
+    assert.deepEqual(first.selections.map(s=>s.id),[7,42]);
+    assert.deepEqual(first.choices[0].motion,[]);
+    assert.deepEqual(f.row.verified.map(o=>o.id),fault==='lost'?[]:[42]);
+    assert.equal(f.releases(),fault==='lost'?1:2);
+    assert.equal(f.row.turns.length,f.releases());
+  }
+});
+
+test('replanning requires a newer frame and a miss after staging never reopens selection',async()=>{
+  const frozen=trial({replan:true,misses:[1],fault:'frozen'});
+  await assert.rejects(frozen.run(),/Missing fresh replanning frame/);
+  assert.equal(frozen.requests.length,2);
+  assert.deepEqual(frozen.commands,[]);
+  let checks=0;
+  const late=trial({replan:true,center:async(_,point)=>{
+    if(++checks===3)throw new PickTargetError('Lost after staging');
+    return point;
+  }});
+  await assert.rejects(late.run(),/Lost after staging/);
+  assert.equal(late.requests.length,2);
+  assert.equal(late.commands.length,1);
+  assert.equal(late.commands[0].name,'robot_move');
+  assert.equal(late.releases(),0);
+});
+
+test('deferred, unknown, stopped or cancelled replans authorize no command',async()=>{
+  for(const [id,fault,reason] of [[19,null,/unavailable/],[999,null,/unavailable/],
+    ['stop',null,/Replanning stopped/],[42,'abort-replan',/abort/i]]){
+    const f=trial({replan:true,misses:[1],sequence:[7,id],fault});
+    await assert.rejects(f.run(),reason);
+    assert.equal(f.requests.length,3);
+    assert.deepEqual(f.commands,[]);
+    assert.deepEqual(f.row.verified,[]);
+  }
+});
+
 test('current order change precedes place proposal, stale edits and changes to delivered IDs stop',async()=>{
   const f=trial({onLift:({id,revision})=>id===7?{id,revision,bin:'B'}:null});
   await f.run();
@@ -127,7 +342,7 @@ test('current order change precedes place proposal, stale edits and changes to d
 test('an isolated wrong color stops a live pick without widening, replanning or moving',async()=>{
   const {ParcelColorError}=await import('../scripts/rua/camera.mjs');
   const widths=[];
-  const f=trial({center:async(jpeg,point,wide)=>{
+  const f=trial({replan:true,center:async(jpeg,point,wide)=>{
     widths.push(wide);
     throw new ParcelColorError();
   }});

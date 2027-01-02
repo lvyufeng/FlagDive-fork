@@ -8,6 +8,13 @@ from xml.etree import ElementTree as ET
 from PIL import Image
 
 
+def occlude_belt(image):
+    """Fixed screen over the right belt segment in the E4 overhead view."""
+    if image.size != (1024, 512):
+        raise ValueError("Unexpected E4 camera size")
+    image.paste((112, 112, 112), (384, 192, 1024, 320))
+
+
 def grip_crop(image, tip, span_y):
     """Keep the measured tip centered. Reject any crop that would need padding."""
     width, height = image.size
@@ -51,6 +58,8 @@ def main():
             image = Image.fromarray(renderer.render())
             if tip is not None:
                 image = grip_crop(image, tip, camera["spanY"])
+            elif scene.get("occluded"):
+                occlude_belt(image)
             if image is None:
                 if not stream:
                     raise ValueError("Grip crop outside camera frame")

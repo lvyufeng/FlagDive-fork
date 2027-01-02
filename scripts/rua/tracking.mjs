@@ -18,7 +18,8 @@ export function checkTrack(expected,point){
 
 // Only the initial fix may be replaced. Both later RGB checks remain
 // mandatory, and there is no recovery loop around motion or dispatch.
-export function visualAim({clock,camera,predict,center,color,row,initial,rate=speed,reacquire=false}){
+export function visualAim({clock,camera,predict,center,color,row,initial,rate=speed,reacquire=false,
+  gripLimitX=Infinity}){
   return async({capture,move,now})=>{
     const origin=initial?.frame.captured_ms??now();
     async function observe(prior,replacing){
@@ -68,11 +69,17 @@ export function visualAim({clock,camera,predict,center,color,row,initial,rate=sp
     const second=await observe(first);
     const staged=record(second);
     if(Math.abs(staged.x)>500||Math.abs(staged.y+50)>55)throw Error('Point outside staging area');
+    // The belt only moves right in E4. Even zero staging latency must
+    // leave enough space for the approach and a complete front crop.
+    const lead=Math.round(rate*contactMs);
+    if(staged.x+lead>gripLimitX)throw Error('Intercept outside grip view');
     // Leave the parcel visible from above until the last RGB observation.
     await move(staged.x,20,240,second.frame);
     const final=await observe(second);
     const current=record(final);
-    return {frame:final.frame,x:current.x+Math.round(rate*contactMs),y:current.y};
+    const x=current.x+lead;
+    if(Math.abs(x)>gripLimitX)throw Error('Intercept outside grip view');
+    return {frame:final.frame,x,y:current.y};
   };
 }
 

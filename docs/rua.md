@@ -284,6 +284,63 @@ run_orders --redirect 3:A
 run_orders --unconfirmed
 ```
 
+### Reconsidering the next order after a miss
+
+By default a recoverable localization miss retries the same order. Add `--replan` to let MiniCPM-o 5.5 reconsider the queue when at least two parcels are eligible. The model sees a new belt image, eligible IDs and colors, completed IDs and the sequence of unsuccessful order IDs in this turn. It can keep the original order, switch to another eligible order or call `stop_transfer`. The host keeps control of destinations. Picking requires another fresh observation after selection. The order session has no motor tools.
+
+Each order keeps its budget of two extra observations across switches and verified deliveries. Deferring an order keeps it pending and consumes no delivery slot. A correction can still address that order by ID. Only a recoverable localization failure with **zero attempted pick commands** can reopen selection. A color mismatch, a failed command or an unknown outcome stops the batch. The trace records the selection frames in `turns[].selections` and the order ID and initial frame of each pick in `turns[].tracks`.
+
+The belt moves right by roughly a quarter of the image width during a ten-second delivery. A parcel near the right edge may leave the workspace if postponed. Both live order modes now check the predicted contact point against the front camera's ±520 mm horizontal limit before staging and again before descent. The measured grip still has to pass both visual inspections.
+
+Use `--miss-first` to simulate a localization miss on both the narrow and wide crops of the first pick only. The flag bypasses those two localizer calls, leaving the model, subsequent images and physics live. Compare the two modes on the same seed. The last command deliberately withholds verification and should exit with status 1.
+
+```sh
+run_orders --seed 17 --miss-first
+run_orders --seed 17 --miss-first --replan
+run_orders --seed 53 --miss-first --replan --redirect 1:B
+run_orders --seed 67 --orders '[{"id":42,"color":"red","bin":"B"},{"id":7,"color":"blue","bin":"A"}]' --miss-first --replan --redirect 42:C
+run_orders --seed 53 --replan --delay-ms 2600 --redirect 3:B
+run_orders --seed 17 --miss-first --replan --unconfirmed
+```
+
+[Eight live simulation runs](rua-replan.csv) used the local MiniCPM-o 5.5 service with 200 ms units. The first six rows are three pairs in run order. Each pair used the same manifest, seed, injected miss and correction. Both policies verified 8/8 deliveries with no duplicate releases. The baseline used 27 model sessions in 83.23 s total. Replanning used 32 in 88.26 s. Seed 17 needed a second fresh localization after the injected miss. In every final pair the model kept the rightmost order. These familiar scenes show the cost of reconsidering a transient miss. They do not establish a delivery gain from switching.
+
+Two separate checks exercised failure handling. With confirmation withheld, one release produced zero verified orders and no next pick. With 2,600 ms of added delay, the tracker discarded a 3,520 ms fix and the batch delivered all three parcels, including the redirected third order.
+
+During development, the first stop proposal menu was rejected by the session policy before motion. An early prompt favoring a different order then switched to the left parcel on seeds 17 and 53. Both trials delivered one parcel before the right parcel passed the pickup or front-view limit. Those runs informed the rightmost-first prompt and the intercept checks. The offline tests exercise successful switching, redirection of a deferred order, exhausted budgets and cancellation.
+
+### Sustained occlusion and missing parcels
+
+Use `--check-belt` to check each proposed pickup image before asking for a point. The RGB check requires at least 400 pixels of the requested hue in the calibrated belt strip (rows 192–319). It returns a boolean and supplies no coordinates. Enough pixels can still come from clutter. The local point, color, tracker and grip checks remain mandatory. A negative result spends the same per-order observation budget as a localization miss.
+
+With `--replan`, the host checks all eligible colors on a fresh image before **reselection**. The model sees that image and can choose an offered ID or stop. The host checks the returned ID against the filtered list. An empty list pauses the batch. The selected order requires a separate fresh pickup image. After the first verified placement the host checks the other initial color before moving back to the belt. If it is absent, the verified delivery stands and the remaining order stays unconfirmed.
+
+The optional `--fault` fixtures start at 17 s, shortly after the second arrival. They cap arrivals at two to prevent a later parcel of the same color from substituting for a missing one. After the first selection, regardless of the model's choice, the simulator applies one intervention.
+
+- `occlusion` covers the right belt segment (columns 384–1023, rows 192–319) for five simulation seconds. Both the model and localizer receive the affected overhead frames. Physics continues.
+- `removal` moves the first free parcel out of the simulated workspace and clears its velocity. No success credit is available for that parcel.
+
+Use the same local service and `run_orders` function as above. Run both modes for each fault on seeds 17, 53 and 67. Any incomplete batch exits with status 1, including partial recoveries.
+
+```sh
+orders='[{"id":1,"color":"red","bin":"A"},{"id":2,"color":"blue","bin":"B"}]'
+run_orders --seed 17 --fault occlusion --check-belt --orders "$orders"
+run_orders --seed 17 --fault occlusion --check-belt --orders "$orders" --replan
+run_orders --seed 17 --fault removal --check-belt --orders "$orders"
+run_orders --seed 17 --fault removal --check-belt --orders "$orders" --replan
+```
+
+[Twelve paired trials](rua-visibility.csv) used the real MiniCPM-o 5.5 service with 200 ms units and a simulated arm. Both modes used the same belt check and two extra observations per order. Rows follow execution order. The IDs in `first_turn_ids` include checks that vetoed pickup before a model point request.
+
+| Intervention | Same-order retry | Replanning | Full batches with replanning |
+|---|---:|---:|---:|
+| Five-second occlusion | 0/6 verified | 6/6 verified | 3/3 |
+| First parcel removed | 0/6 verified | 3/6 verified | 0/3 |
+
+In every pair the first selection was red. Same-order retries exhausted the observation budget in about one second. Replanning offered only blue and the option to stop after checking the new image. The model chose blue in all six runs. After occlusion, all three runs delivered blue to B and then red to A. After removal, each run delivered blue to B and paused before returning to the belt. The nine releases matched nine verified deliveries.
+
+These results measure the combined RGB filter and model choice on three familiar seeds. The comparison does not test waiting five seconds or generalization to other colors. An earlier version allowed all eligible IDs on reselection and delivered the remaining parcel in one of three removal runs. That observation informed the filtered menu. Both flags remain opt-in.
+
 ## Real-time conveyor
 
 What happens when the belt keeps moving while MiniCPM-o thinks? The [live runner](../scripts/rua/live.mjs) uses the same four mixed-shape seeds as the paused experiment. These are repeat trials on familiar scenes. Only the first RGB image goes to the model. The controller has no item poses or feedback from the scorer. The overhead camera runs locally.

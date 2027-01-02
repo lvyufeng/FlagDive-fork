@@ -6,7 +6,8 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {wavPCM} from '../../FlagDive/solo/presentation.cjs';
 import {listen} from './listen.mjs';
 import {loadE4,e4Driver} from './e4.mjs';
-import {openCamera,center} from './camera.mjs';
+import {openCamera,center,beltVisible,PickTargetError} from './camera.mjs';
+import {visibilityTrial} from './visibility.mjs';
 import {realClock} from './clock.mjs';
 import {prepare} from './transfer.mjs';
 import {localService,proposeAction} from './point.mjs';
@@ -17,16 +18,24 @@ const {values}=parseArgs({options:{
   root:{type:'string',default:'experiments/runs/goal1/MiniSkydive'},
   python:{type:'string',default:'python3'},port:{type:'string',default:'51281'},
   seed:{type:'string',default:'17'},orders:{type:'string'},redirect:{type:'string'},
-  'delay-ms':{type:'string',default:'0'},unconfirmed:{type:'boolean'},voice:{type:'string'}
+  'delay-ms':{type:'string',default:'0'},unconfirmed:{type:'boolean'},voice:{type:'string'},
+  replan:{type:'boolean'},'miss-first':{type:'boolean'},
+  'check-belt':{type:'boolean'},fault:{type:'string'}
 }});
 const seed=Number(values.seed),delay=Number(values['delay-ms']);
-const ticks=scenes.find(s=>s[0]===seed)?.[1];
+const fault=values.fault;
+if(fault!==undefined&&(!['occlusion','removal'].includes(fault)||values['miss-first']))
+  throw Error('Choose occlusion or removal without --miss-first');
+const scene=scenes.find(s=>s[0]===seed);
+// Start shortly after the second arrival so deferral can be feasible.
+const ticks=scene&&(fault?1650:scene[1]);
 if(!ticks||!Number.isInteger(delay)||delay<0||delay>5000||
    !/^\d{1,5}$/.test(values.port)||+values.port<1||+values.port>65535)throw Error('Invalid E4 settings');
 const colors=queueColors(seed);
 const orders=values.orders===undefined?
-  colors.map((color,i)=>({id:i+1,color,bin:['A','A','C'][i]})):JSON.parse(values.orders);
+  colors.slice(0,fault?2:colors.length).map((color,i)=>({id:i+1,color,bin:['A','A','C'][i]})):JSON.parse(values.orders);
 if(manifest(orders).some(o=>colors[o.item]!==o.color))throw Error('Manifest does not match arrival colors');
+if(fault&&orders.length!==2)throw Error('Visibility trials require two orders');
 const redirect=values.redirect?.match(/^(\d+):([ABC])$/);
 if(values.redirect!==undefined&&(!redirect||!orders.some(o=>o.id===+redirect[1])))
   throw Error('Invalid redirect');
@@ -37,22 +46,35 @@ const transport=localService(+values.port);
 const create=await loadE4(values.root);
 const game=await create({level:1,seed});
 const row={seed,ticks,orders,delay,unconfirmed:!!values.unconfirmed,calls:0,ok:false};
+row.replan=!!values.replan;
+row.missFirst=!!values['miss-first'];
+row.checkBelt=!!values['check-belt'];
 let camera,clock;
 try{
   prepare(game,ticks,true,true);
   game.cfg={...game.cfg,interval:60};
+  const trial=fault?visibilityTrial(game,fault,row):null;
   camera=await openCamera(values.python,create.cameraInput(game));
+  const overhead=()=>camera.capture(game.data.qpos,{occluded:trial?.occluded()});
   clock=realClock(game);
   const driver=e4Driver(game,undefined,clock);
   let delayed=false,redirected=false;
-  await runOrders({orders,driver,clock,row,
+  await runOrders({orders,driver,clock,row,replan:row.replan,
     async tick(){
       await clock.beforeTick();
       if(game.report)throw Error('Simulation ended');
       game.tick();
     },
-    camera:()=>camera.capture(game.data.qpos),
-    center:(...args)=>center(values.python,...args),
+    camera:overhead,
+    visible:row.checkBelt?(jpeg,color)=>beltVisible(values.python,jpeg,color):undefined,
+    async center(jpeg,anchor,wide,color){
+      // Simulate a missing target on both crops of the first fix only.
+      if(row.missFirst&&!row.injectedMiss){
+        if(wide)row.injectedMiss=true;
+        throw new PickTargetError('No isolated parcel near point');
+      }
+      return center(values.python,jpeg,anchor,wide,color);
+    },
     async gripView(frame,color){
       const jpeg=await camera.gripView(game.data.qpos,frame.tip_mm);
       const point=await center(values.python,jpeg,{x:500,y:500},false,color);
@@ -61,6 +83,7 @@ try{
     async propose(input){
       row.calls++;
       const result=await proposeAction(input,transport);
+      if(result.name==='choose_order')trial?.afterSelection();
       if(delay&&!delayed&&result.name==='pick'){
         delayed=true;
         await sleep(delay);
@@ -71,7 +94,7 @@ try{
       if(pcm&&!redirected){
         redirected=true;
         row.calls++;
-        row.voice=await listen({jpeg:await camera.capture(game.data.qpos),pcm,
+        row.voice=await listen({jpeg:await overhead(),pcm,
           orderNumbers:pending.map(o=>o.id)},transport);
         return spokenRedirect(row.voice.intent,pending,revision);
       }
